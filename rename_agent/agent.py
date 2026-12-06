@@ -211,6 +211,14 @@ async def tool_analyze_file(args: dict[str, Any]) -> dict[str, Any]:
             }
         )
 
+    if result.get("extraction_error"):
+        content.append(
+            {
+                "type": "text",
+                "text": f"PDF extraction diagnostic: {result['extraction_error']}",
+            }
+        )
+
     return {"content": content}
 
 

@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import unicodedata
 from pathlib import Path
 from typing import Any, Optional
 
@@ -43,7 +44,41 @@ def sanitize_filename(name: str) -> str:
     return result
 
 
-def get_unique_path(file_path: Path, reserved: Optional[set[Path]] = None) -> Path:
+def _case_sensitive(directory: Path) -> bool:
+    """Inspect existing directory aliases without creating probe files."""
+    directory = directory.resolve()
+    for ancestor in (directory, *directory.parents):
+        alternate = (
+            ancestor.with_name(ancestor.name.swapcase()) if ancestor.name else ancestor
+        )
+        if alternate != ancestor and ancestor.exists():
+            return not (alternate.exists() and ancestor.samefile(alternate))
+    return os.name != "nt"
+
+
+def _path_key(path: Path) -> str:
+    resolved = path.resolve()
+    if _case_sensitive(resolved.parent):
+        return str(resolved)
+    return unicodedata.normalize("NFD", str(resolved)).casefold()
+
+
+def _preview_exists(path: Path, reserved: set[Path], vacated: set[Path]) -> bool:
+    if not reserved and not vacated:
+        return path.exists()
+    key = _path_key(path)
+    if any(_path_key(claim) == key for claim in reserved):
+        return True
+    if any(_path_key(source) == key for source in vacated):
+        return False
+    return path.exists()
+
+
+def get_unique_path(
+    file_path: Path,
+    reserved: Optional[set[Path]] = None,
+    vacated: Optional[set[Path]] = None,
+) -> Path:
     """Get a unique path if the file already exists.
 
     Args:
@@ -53,7 +88,8 @@ def get_unique_path(file_path: Path, reserved: Optional[set[Path]] = None) -> Pa
         A path that doesn't exist (may have number suffix)
     """
     reserved = reserved or set()
-    if not file_path.exists() and file_path.resolve() not in reserved:
+    vacated = vacated or set()
+    if not _preview_exists(file_path, reserved, vacated):
         return file_path
 
     base = file_path.stem
@@ -63,7 +99,7 @@ def get_unique_path(file_path: Path, reserved: Optional[set[Path]] = None) -> Pa
     counter = 1
     while True:
         new_path = parent / f"{base} ({counter}){ext}"
-        if not new_path.exists() and new_path.resolve() not in reserved:
+        if not _preview_exists(new_path, reserved, vacated):
             return new_path
         counter += 1
         if counter > 1000:  # Safety limit
@@ -75,6 +111,7 @@ def preview_rename(
     new_name: str,
     destination_dir: Optional[str] = None,
     reserved: Optional[set[Path]] = None,
+    vacated: Optional[set[Path]] = None,
 ) -> dict[str, Any]:
     """Preview a rename operation without executing it.
 
@@ -88,7 +125,7 @@ def preview_rename(
     """
     source = Path(file_path)
 
-    if not source.exists():
+    if not _preview_exists(source, reserved or set(), vacated or set()):
         return {"error": f"File not found: {file_path}"}
 
     # Sanitize the new name
@@ -108,7 +145,7 @@ def preview_rename(
         new_path = source.parent / new_filename
 
     # Check for conflicts
-    unique_path = get_unique_path(new_path, reserved)
+    unique_path = get_unique_path(new_path, reserved, vacated)
     has_conflict = unique_path != new_path
 
     return {
@@ -205,6 +242,7 @@ def apply_batch_rename(
     """
     results = []
     reserved: set[Path] = set()
+    vacated: set[Path] = set()
     success_count = 0
     failure_count = 0
 
@@ -227,10 +265,15 @@ def apply_batch_rename(
         dest = rename.get("destination_dir", destination_dir)
 
         if dry_run:
-            preview = preview_rename(file_path, new_name, dest, reserved)
+            preview = preview_rename(file_path, new_name, dest, reserved, vacated)
             preview["dry_run"] = True
             results.append(preview)
             if "error" not in preview:
+                source = Path(file_path).resolve()
+                reserved = {
+                    claim for claim in reserved if _path_key(claim) != _path_key(source)
+                }
+                vacated.add(source)
                 reserved.add(Path(preview["new_path"]).resolve())
                 success_count += 1
             else:

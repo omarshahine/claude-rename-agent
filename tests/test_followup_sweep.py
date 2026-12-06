@@ -1,7 +1,11 @@
 import asyncio
 import json
 from pathlib import Path
-import tomllib
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 import pytest
 import typer
@@ -42,6 +46,66 @@ def test_batch_preview_reserves_destinations(tmp_path):
     assert [r["new_path"] for r in preview["results"]] == [
         r["new_path"] for r in actual["results"]
     ]
+
+
+@pytest.mark.parametrize("reuse_created", [False, True])
+def test_batch_preview_tracks_removed_and_created_sources(tmp_path, reuse_created):
+    (tmp_path / "a.txt").write_text("first")
+    (tmp_path / "b.txt").write_text("second")
+    renames = [
+        {"file_path": str(tmp_path / "a.txt"), "new_name": "c"},
+        {
+            "file_path": str(tmp_path / ("c.txt" if reuse_created else "b.txt")),
+            "new_name": "a",
+        },
+    ]
+    preview = file_renamer.apply_batch_rename(renames, dry_run=True)
+    actual = file_renamer.apply_batch_rename(renames)
+    assert preview["success_count"] == actual["success_count"] == 2
+    assert [r["new_path"] for r in preview["results"]] == [
+        r["new_path"] for r in actual["results"]
+    ]
+
+
+def test_batch_preview_case_only_destinations(tmp_path):
+    probe = tmp_path / "CaseProbe.txt"
+    probe.write_text("sample")
+    insensitive = (tmp_path / "caseprobe.txt").exists()
+    renames = []
+    for index, name in enumerate(["Receipt", "receipt"]):
+        source = tmp_path / f"source{index}.txt"
+        source.write_text("sample")
+        renames.append({"file_path": str(source), "new_name": name})
+    preview = file_renamer.apply_batch_rename(renames, dry_run=True)
+    actual = file_renamer.apply_batch_rename(renames)
+    assert [r["new_path"] for r in preview["results"]] == [
+        r["new_path"] for r in actual["results"]
+    ]
+    assert preview["results"][1]["has_conflict"] is insensitive
+
+
+@pytest.mark.parametrize("image", [None, "c2FtcGxl"])
+def test_mcp_pdf_extraction_diagnostic(monkeypatch, image):
+    monkeypatch.setattr(
+        agent,
+        "analyze_file",
+        lambda _: {
+            "file_info": {"name": "sample.pdf", "size": 1},
+            "content_type": "pdf",
+            "text_content": None,
+            "image_base64": image,
+            "extraction_error": "Synthetic PDF failure",
+        },
+    )
+    result = asyncio.run(agent.tool_analyze_file.handler({"file_path": "sample.pdf"}))
+    diagnostic = [
+        block
+        for block in result["content"]
+        if block["type"] == "text" and "Synthetic PDF failure" in block["text"]
+    ]
+    assert len(diagnostic) == 1
+    assert "Content:" not in diagnostic[0]["text"]
+    assert any(block["type"] == "image" for block in result["content"]) is bool(image)
 
 
 def test_mcp_image_contract(monkeypatch):
