@@ -106,7 +106,7 @@ def extract_pdf_text(
             # Check if we're exceeding the character limit
             if total_chars + len(page_text) > max_chars:
                 remaining = max_chars - total_chars
-                if remaining > 100:
+                if remaining > 100 and page_text[:remaining].strip():
                     text_parts.append(
                         f"--- Page {page_num + 1} ---\n{page_text[:remaining]}\n[...truncated...]"
                     )

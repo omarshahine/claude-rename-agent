@@ -3,6 +3,8 @@
 import os
 import shutil
 import unicodedata
+import tempfile
+import sys
 from pathlib import Path
 from typing import Any, Optional
 
@@ -45,39 +47,76 @@ def sanitize_filename(name: str) -> str:
 
 
 def _case_sensitive(directory: Path) -> bool:
-    """Inspect existing directory aliases without creating probe files."""
-    directory = directory.resolve()
-    for ancestor in (directory, *directory.parents):
-        alternate = (
-            ancestor.with_name(ancestor.name.swapcase()) if ancestor.name else ancestor
-        )
-        if alternate != ancestor and ancestor.exists():
-            return not (alternate.exists() and ancestor.samefile(alternate))
-    return os.name != "nt"
+    """Determine lookup behavior inside this directory, including mount points."""
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        entries = []
+    names = {entry.name for entry in entries}
+    for entry in entries:
+        if entry.is_symlink():
+            continue
+        alternate = entry.with_name(entry.name.swapcase())
+        if alternate != entry:
+            if alternate.name in names:
+                return True  # Distinct entries can be hardlinks to the same inode.
+            return not (alternate.exists() and entry.samefile(alternate))
+    # Empty directories (or names without letters) provide no lookup evidence.
+    # A temporary probe leaves no persistent files and runs once per batch directory.
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix=".rename-agent-CaseProbe-", dir=directory
+        ) as probe:
+            entry = Path(probe.name)
+            alternate = entry.with_name(entry.name.swapcase())
+            return not (alternate.exists() and entry.samefile(alternate))
+    except OSError:
+        # Read-only empty destinations cannot accept an actual rename either.
+        return os.name != "nt" and sys.platform != "darwin"
 
 
-def _path_key(path: Path) -> str:
-    resolved = path.resolve()
-    if _case_sensitive(resolved.parent):
-        return str(resolved)
-    return unicodedata.normalize("NFD", str(resolved)).casefold()
+class _PreviewState:
+    """Virtual directory entries and cached filesystem lookups for one batch."""
 
+    def __init__(self):
+        self.reserved: set[str] = set()
+        self.vacated: set[str] = set()
+        self.keys: dict[Path, str] = {}
+        self.directories: dict[Path, tuple[Path, bool]] = {}
 
-def _preview_exists(path: Path, reserved: set[Path], vacated: set[Path]) -> bool:
-    if not reserved and not vacated:
+    def key(self, path: Path) -> str:
+        if path not in self.keys:
+            if path.parent not in self.directories:
+                parent = path.parent.resolve()
+                self.directories[path.parent] = (parent, _case_sensitive(parent))
+            parent, sensitive = self.directories[path.parent]
+            # Moving a symlink moves its directory entry, not its target.
+            value = str(parent / path.name)
+            self.keys[path] = (
+                value if sensitive else unicodedata.normalize("NFD", value).casefold()
+            )
+        return self.keys[path]
+
+    def exists(self, path: Path) -> bool:
+        key = self.key(path)
+        if key in self.reserved:
+            return True
+        if key in self.vacated:
+            return False
         return path.exists()
-    key = _path_key(path)
-    if any(_path_key(claim) == key for claim in reserved):
-        return True
-    if any(_path_key(source) == key for source in vacated):
-        return False
-    return path.exists()
+
+    def move(self, source: Path, destination: Path):
+        key = self.key(source)
+        self.reserved.discard(key)
+        self.vacated.add(key)
+        self.reserved.add(self.key(destination))
 
 
 def get_unique_path(
     file_path: Path,
     reserved: Optional[set[Path]] = None,
     vacated: Optional[set[Path]] = None,
+    _state: Optional[_PreviewState] = None,
 ) -> Path:
     """Get a unique path if the file already exists.
 
@@ -87,9 +126,12 @@ def get_unique_path(
     Returns:
         A path that doesn't exist (may have number suffix)
     """
-    reserved = reserved or set()
-    vacated = vacated or set()
-    if not _preview_exists(file_path, reserved, vacated):
+    if _state is None and (reserved or vacated):
+        _state = _PreviewState()
+        _state.reserved.update(_state.key(path) for path in reserved or set())
+        _state.vacated.update(_state.key(path) for path in vacated or set())
+    exists = _state.exists if _state is not None else Path.exists
+    if not exists(file_path):
         return file_path
 
     base = file_path.stem
@@ -99,7 +141,7 @@ def get_unique_path(
     counter = 1
     while True:
         new_path = parent / f"{base} ({counter}){ext}"
-        if not _preview_exists(new_path, reserved, vacated):
+        if not exists(new_path):
             return new_path
         counter += 1
         if counter > 1000:  # Safety limit
@@ -112,6 +154,7 @@ def preview_rename(
     destination_dir: Optional[str] = None,
     reserved: Optional[set[Path]] = None,
     vacated: Optional[set[Path]] = None,
+    _state: Optional[_PreviewState] = None,
 ) -> dict[str, Any]:
     """Preview a rename operation without executing it.
 
@@ -125,7 +168,11 @@ def preview_rename(
     """
     source = Path(file_path)
 
-    if not _preview_exists(source, reserved or set(), vacated or set()):
+    if _state is None and (reserved or vacated):
+        _state = _PreviewState()
+        _state.reserved.update(_state.key(path) for path in reserved or set())
+        _state.vacated.update(_state.key(path) for path in vacated or set())
+    if not (_state.exists(source) if _state is not None else source.exists()):
         return {"error": f"File not found: {file_path}"}
 
     # Sanitize the new name
@@ -145,7 +192,7 @@ def preview_rename(
         new_path = source.parent / new_filename
 
     # Check for conflicts
-    unique_path = get_unique_path(new_path, reserved, vacated)
+    unique_path = get_unique_path(new_path, _state=_state)
     has_conflict = unique_path != new_path
 
     return {
@@ -241,8 +288,7 @@ def apply_batch_rename(
         Results dict with success count, failures, and details
     """
     results = []
-    reserved: set[Path] = set()
-    vacated: set[Path] = set()
+    state = _PreviewState() if dry_run else None
     success_count = 0
     failure_count = 0
 
@@ -265,16 +311,11 @@ def apply_batch_rename(
         dest = rename.get("destination_dir", destination_dir)
 
         if dry_run:
-            preview = preview_rename(file_path, new_name, dest, reserved, vacated)
+            preview = preview_rename(file_path, new_name, dest, _state=state)
             preview["dry_run"] = True
             results.append(preview)
             if "error" not in preview:
-                source = Path(file_path).resolve()
-                reserved = {
-                    claim for claim in reserved if _path_key(claim) != _path_key(source)
-                }
-                vacated.add(source)
-                reserved.add(Path(preview["new_path"]).resolve())
+                state.move(Path(file_path), Path(preview["new_path"]))
                 success_count += 1
             else:
                 failure_count += 1

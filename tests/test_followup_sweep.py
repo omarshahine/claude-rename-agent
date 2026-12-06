@@ -84,6 +84,119 @@ def test_batch_preview_case_only_destinations(tmp_path):
     assert preview["results"][1]["has_conflict"] is insensitive
 
 
+def test_batch_preview_symlink_and_target(tmp_path):
+    target = tmp_path / "original.txt"
+    target.write_text("sample")
+    link = tmp_path / "link.txt"
+    link.symlink_to(target.name)
+    renames = [
+        {"file_path": str(link), "new_name": "renamed-link"},
+        {"file_path": str(target), "new_name": "renamed-target"},
+    ]
+    preview = file_renamer.apply_batch_rename(renames, dry_run=True)
+    actual = file_renamer.apply_batch_rename(renames)
+    assert preview["success_count"] == actual["success_count"] == 2
+    assert [r["new_path"] for r in preview["results"]] == [
+        r["new_path"] for r in actual["results"]
+    ]
+    assert (tmp_path / "renamed - link.txt").is_symlink()
+
+
+def test_case_policy_uses_destination_entries(tmp_path, monkeypatch):
+    destination = tmp_path / "MixedMount"
+    destination.mkdir()
+    entry = destination / "Sample.txt"
+    entry.write_text("sample")
+    real_exists = Path.exists
+    real_samefile = Path.samefile
+
+    def exists(path):
+        if path == tmp_path / "mIXEDmOUNT":
+            return False  # The parent has case-sensitive lookups.
+        if path == destination / "sAMPLE.TXT":
+            return True  # The destination has case-insensitive lookups.
+        return real_exists(path)
+
+    def samefile(path, other):
+        if path == entry and other == destination / "sAMPLE.TXT":
+            return True
+        return real_samefile(path, other)
+
+    monkeypatch.setattr(Path, "exists", exists)
+    monkeypatch.setattr(Path, "samefile", samefile)
+    assert file_renamer._case_sensitive(destination) is False
+
+
+def test_batch_preview_caches_filesystem_keys(tmp_path, monkeypatch):
+    calls = 0
+    policy_calls = 0
+    original = Path.resolve
+    original_policy = file_renamer._case_sensitive
+
+    def resolve(path, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(path, *args, **kwargs)
+
+    def policy(path):
+        nonlocal policy_calls
+        policy_calls += 1
+        return original_policy(path)
+
+    renames = []
+    for index in range(40):
+        source = tmp_path / f"source{index}.txt"
+        source.write_text("sample")
+        renames.append({"file_path": str(source), "new_name": f"target{index}"})
+    monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setattr(file_renamer, "_case_sensitive", policy)
+    result = file_renamer.apply_batch_rename(renames, dry_run=True)
+    assert result["success_count"] == 40
+    assert calls < 200  # Filesystem work stays linear in distinct batch entries.
+    assert policy_calls == 1
+
+
+def test_empty_destination_case_probe_leaves_no_files(tmp_path):
+    destination = tmp_path / "empty"
+    destination.mkdir()
+    renames = []
+    for index, name in enumerate(["Receipt", "receipt"]):
+        source = tmp_path / f"source{index}.txt"
+        source.write_text("sample")
+        renames.append({"file_path": str(source), "new_name": name})
+    preview = file_renamer.apply_batch_rename(renames, str(destination), dry_run=True)
+    assert list(destination.iterdir()) == []
+    actual = file_renamer.apply_batch_rename(renames, str(destination))
+    assert [r["new_path"] for r in preview["results"]] == [
+        r["new_path"] for r in actual["results"]
+    ]
+
+
+def test_truncated_whitespace_pdf_is_not_ready(tmp_path, monkeypatch):
+    path = tmp_path / "sample.pdf"
+    path.write_bytes(b"synthetic")
+
+    class Page:
+        def get_text(self):
+            return " " * 30001
+
+    class Document:
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, index):
+            return Page()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(file_analyzer.fitz, "open", lambda _: Document())
+    monkeypatch.setattr(file_analyzer, "extract_pdf_first_page_image", lambda _: None)
+    result = file_analyzer.analyze_file(str(path))
+    assert not result["text_content"]
+    assert not result["analysis_ready"]
+
+
 @pytest.mark.parametrize("image", [None, "c2FtcGxl"])
 def test_mcp_pdf_extraction_diagnostic(monkeypatch, image):
     monkeypatch.setattr(
