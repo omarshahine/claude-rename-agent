@@ -119,6 +119,8 @@ class _PreviewState:
         self.reserved.add(destination_key)
         if target is not None:
             self.symlinks[destination_key] = target
+        else:
+            self.symlinks.pop(destination_key, None)
 
 
 def get_unique_path(

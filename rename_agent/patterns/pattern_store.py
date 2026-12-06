@@ -54,7 +54,12 @@ class PatternStore:
                 with open(self.history_file, "r") as f:
                     data = json.load(f)
                     history = data.get("history", [])
-                    self._total_renames = data.get("total_renames", len(history))
+                    count = data.get("total_renames")
+                    self._total_renames = (
+                        count
+                        if type(count) is int and count >= len(history)
+                        else len(history)
+                    )
                     self._history = history[-1000:]
             except (json.JSONDecodeError, KeyError) as e:
                 print(f"Warning: Could not load history: {e}")

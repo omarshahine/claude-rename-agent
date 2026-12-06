@@ -119,6 +119,39 @@ def test_batch_preview_target_before_symlink(tmp_path):
     assert "File not found" in preview["results"][1]["error"]
 
 
+def test_batch_preview_regular_file_replaces_virtual_dangling_link(tmp_path):
+    source_dir = tmp_path / "source"
+    destination = tmp_path / "destination"
+    source_dir.mkdir()
+    destination.mkdir()
+    (source_dir / "target.txt").write_text("target")
+    link = source_dir / "link.txt"
+    link.symlink_to("target.txt")
+    regular = source_dir / "regular.txt"
+    regular.write_text("regular")
+    replacement = destination / "replacement.txt"
+    renames = [
+        {
+            "file_path": str(link),
+            "new_name": "replacement",
+            "destination_dir": str(destination),
+        },
+        {
+            "file_path": str(regular),
+            "new_name": "replacement",
+            "destination_dir": str(destination),
+        },
+        {"file_path": str(replacement), "new_name": "final"},
+    ]
+    preview = file_renamer.apply_batch_rename(renames, dry_run=True)
+    actual = file_renamer.apply_batch_rename(renames)
+    assert preview["success_count"] == actual["success_count"] == 3
+    assert [r["new_path"] for r in preview["results"]] == [
+        r["new_path"] for r in actual["results"]
+    ]
+    assert (destination / "final.txt").read_text() == "regular"
+
+
 def test_case_policy_uses_destination_entries(tmp_path, monkeypatch):
     destination = tmp_path / "MixedMount"
     destination.mkdir()
@@ -306,6 +339,34 @@ def test_legacy_history_count(tmp_path):
         json.dumps({"history": [{"new_name": "sample.txt"}]})
     )
     assert PatternStore(str(tmp_path)).get_stats()["total_renames"] == 1
+
+
+@pytest.mark.parametrize("invalid_count", [None, "invalid", -1, True, 1.5, {}, []])
+def test_invalid_history_count_does_not_fail_after_rename(
+    tmp_path, monkeypatch, invalid_count
+):
+    data_dir = tmp_path / "store"
+    data_dir.mkdir()
+    (data_dir / "history.json").write_text(
+        json.dumps(
+            {
+                "history": [{"new_name": "previous.txt"}],
+                "total_renames": invalid_count,
+            }
+        )
+    )
+    store = PatternStore(str(data_dir))
+    assert type(store.get_stats()["total_renames"]) is int
+    monkeypatch.setattr(file_renamer, "get_store", lambda: store)
+    source = tmp_path / "sample.txt"
+    source.write_text("sample")
+    result = file_renamer.apply_rename(str(source), "renamed", pattern_id="synthetic")
+    assert result["success"]
+    assert not source.exists()
+    assert (tmp_path / "renamed.txt").read_text() == "sample"
+    assert store.get_stats()["total_renames"] == 2
+    assert len(store.get_history()) == 2
+    assert PatternStore(str(data_dir)).get_stats()["total_renames"] == 2
 
 
 class FailedClient:
