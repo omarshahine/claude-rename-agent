@@ -102,6 +102,23 @@ def test_batch_preview_symlink_and_target(tmp_path):
     assert (tmp_path / "renamed - link.txt").is_symlink()
 
 
+def test_batch_preview_target_before_symlink(tmp_path):
+    target = tmp_path / "a.txt"
+    target.write_text("sample")
+    link = tmp_path / "link.txt"
+    link.symlink_to(target.name)
+    renames = [
+        {"file_path": str(target), "new_name": "b"},
+        {"file_path": str(link), "new_name": "renamed"},
+    ]
+    preview = file_renamer.apply_batch_rename(renames, dry_run=True)
+    assert target.exists() and link.exists()
+    actual = file_renamer.apply_batch_rename(renames)
+    assert preview["success_count"] == actual["success_count"] == 1
+    assert preview["failure_count"] == actual["failure_count"] == 1
+    assert "File not found" in preview["results"][1]["error"]
+
+
 def test_case_policy_uses_destination_entries(tmp_path, monkeypatch):
     destination = tmp_path / "MixedMount"
     destination.mkdir()
@@ -156,16 +173,27 @@ def test_batch_preview_caches_filesystem_keys(tmp_path, monkeypatch):
     assert policy_calls == 1
 
 
-def test_empty_destination_case_probe_leaves_no_files(tmp_path):
+def test_empty_destination_dry_run_does_not_write(tmp_path, monkeypatch):
     destination = tmp_path / "empty"
     destination.mkdir()
+    before = destination.stat().st_mtime_ns
+
+    def forbid_probe(*args, **kwargs):
+        pytest.fail("Dry runs must not create destination probe files")
+
+    import tempfile
+
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", forbid_probe)
     renames = []
-    for index, name in enumerate(["Receipt", "receipt"]):
+    for index, name in enumerate(["Receipt", "Receipt"]):
         source = tmp_path / f"source{index}.txt"
         source.write_text("sample")
         renames.append({"file_path": str(source), "new_name": name})
     preview = file_renamer.apply_batch_rename(renames, str(destination), dry_run=True)
     assert list(destination.iterdir()) == []
+    assert destination.stat().st_mtime_ns == before
+    assert all(result["case_policy"] == "unknown" for result in preview["results"])
+    assert all("unknown" in result["warning"] for result in preview["results"])
     actual = file_renamer.apply_batch_rename(renames, str(destination))
     assert [r["new_path"] for r in preview["results"]] == [
         r["new_path"] for r in actual["results"]

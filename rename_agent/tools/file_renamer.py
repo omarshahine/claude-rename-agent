@@ -3,8 +3,6 @@
 import os
 import shutil
 import unicodedata
-import tempfile
-import sys
 from pathlib import Path
 from typing import Any, Optional
 
@@ -46,7 +44,7 @@ def sanitize_filename(name: str) -> str:
     return result
 
 
-def _case_sensitive(directory: Path) -> bool:
+def _case_sensitive(directory: Path) -> Optional[bool]:
     """Determine lookup behavior inside this directory, including mount points."""
     try:
         entries = list(directory.iterdir())
@@ -61,18 +59,8 @@ def _case_sensitive(directory: Path) -> bool:
             if alternate.name in names:
                 return True  # Distinct entries can be hardlinks to the same inode.
             return not (alternate.exists() and entry.samefile(alternate))
-    # Empty directories (or names without letters) provide no lookup evidence.
-    # A temporary probe leaves no persistent files and runs once per batch directory.
-    try:
-        with tempfile.NamedTemporaryFile(
-            prefix=".rename-agent-CaseProbe-", dir=directory
-        ) as probe:
-            entry = Path(probe.name)
-            alternate = entry.with_name(entry.name.swapcase())
-            return not (alternate.exists() and entry.samefile(alternate))
-    except OSError:
-        # Read-only empty destinations cannot accept an actual rename either.
-        return os.name != "nt" and sys.platform != "darwin"
+    # Never create probe files during a dry run. Report missing lookup evidence.
+    return None
 
 
 class _PreviewState:
@@ -82,7 +70,8 @@ class _PreviewState:
         self.reserved: set[str] = set()
         self.vacated: set[str] = set()
         self.keys: dict[Path, str] = {}
-        self.directories: dict[Path, tuple[Path, bool]] = {}
+        self.directories: dict[Path, tuple[Path, Optional[bool]]] = {}
+        self.symlinks: dict[str, Path] = {}
 
     def key(self, path: Path) -> str:
         if path not in self.keys:
@@ -93,23 +82,43 @@ class _PreviewState:
             # Moving a symlink moves its directory entry, not its target.
             value = str(parent / path.name)
             self.keys[path] = (
-                value if sensitive else unicodedata.normalize("NFD", value).casefold()
+                value
+                if sensitive is not False
+                else unicodedata.normalize("NFD", value).casefold()
             )
         return self.keys[path]
 
-    def exists(self, path: Path) -> bool:
+    def exists(self, path: Path, seen: Optional[set[str]] = None) -> bool:
         key = self.key(path)
-        if key in self.reserved:
-            return True
-        if key in self.vacated:
+        seen = set() if seen is None else seen
+        if key in seen:
             return False
+        seen.add(key)
+        if key in self.reserved:
+            target = self.symlinks.get(key)
+            if target is None:
+                return True
+        elif key in self.vacated:
+            return False
+        else:
+            target = path.readlink() if path.is_symlink() else None
+        if target is not None:
+            target = target if target.is_absolute() else path.parent / target
+            return self.exists(target, seen)
         return path.exists()
 
     def move(self, source: Path, destination: Path):
         key = self.key(source)
+        if key in self.reserved:
+            target = self.symlinks.pop(key, None)
+        else:
+            target = source.readlink() if source.is_symlink() else None
         self.reserved.discard(key)
         self.vacated.add(key)
-        self.reserved.add(self.key(destination))
+        destination_key = self.key(destination)
+        self.reserved.add(destination_key)
+        if target is not None:
+            self.symlinks[destination_key] = target
 
 
 def get_unique_path(
@@ -195,7 +204,7 @@ def preview_rename(
     unique_path = get_unique_path(new_path, _state=_state)
     has_conflict = unique_path != new_path
 
-    return {
+    result = {
         "original_path": str(source),
         "original_name": source.name,
         "new_name": new_filename,
@@ -204,6 +213,12 @@ def preview_rename(
         "has_conflict": has_conflict,
         "conflict_resolution": str(unique_path) if has_conflict else None,
     }
+    if _state is not None and _state.directories[new_path.parent][1] is None:
+        result["case_policy"] = "unknown"
+        result["warning"] = (
+            "Destination case policy is unknown; case-only collisions cannot be predicted."
+        )
+    return result
 
 
 def apply_rename(
