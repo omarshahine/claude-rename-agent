@@ -31,6 +31,7 @@ class PatternStore:
 
         self._patterns: dict[str, PatternRule] = {}
         self._history: list[dict] = []
+        self._total_renames = 0
 
         self._load()
 
@@ -51,7 +52,10 @@ class PatternStore:
         if self.history_file.exists():
             try:
                 with open(self.history_file, "r") as f:
-                    self._history = json.load(f).get("history", [])
+                    data = json.load(f)
+                    history = data.get("history", [])
+                    self._total_renames = data.get("total_renames", len(history))
+                    self._history = history[-1000:]
             except (json.JSONDecodeError, KeyError) as e:
                 print(f"Warning: Could not load history: {e}")
 
@@ -88,7 +92,9 @@ class PatternStore:
             json.dump(patterns_data, f, indent=2)
 
         # Save history (keep last 1000 entries)
+        self._history = self._history[-1000:]
         history_data = {
+            "total_renames": self._total_renames,
             "version": "1.0",
             "updated_at": datetime.now().isoformat(),
             "history": self._history[-1000:],
@@ -124,7 +130,9 @@ class PatternStore:
                     return pattern
 
         # Fall back to the most used general pattern
-        general_patterns = [p for p in patterns if not p.match_keywords and not p.match_institutions]
+        general_patterns = [
+            p for p in patterns if not p.match_keywords and not p.match_institutions
+        ]
         if general_patterns:
             return general_patterns[0]
 
@@ -228,14 +236,17 @@ class PatternStore:
             rule.last_used = datetime.now().isoformat()
 
         # Record in history
-        self._history.append({
-            "timestamp": datetime.now().isoformat(),
-            "pattern_id": pattern_id,
-            "document_type": doc.document_type.value,
-            "original_name": doc.original_name,
-            "new_name": new_name,
-            "institution": doc.institution,
-        })
+        self._total_renames += 1
+        self._history.append(
+            {
+                "timestamp": datetime.now().isoformat(),
+                "pattern_id": pattern_id,
+                "document_type": doc.document_type.value,
+                "original_name": doc.original_name,
+                "new_name": new_name,
+                "institution": doc.institution,
+            }
+        )
 
         self._save()
 
@@ -256,8 +267,9 @@ class PatternStore:
         # Check if we already have a pattern for this institution
         if institution:
             for rule in self._patterns.values():
-                if (rule.document_type == doc_type and
-                    institution.lower() in [i.lower() for i in rule.match_institutions]):
+                if rule.document_type == doc_type and institution.lower() in [
+                    i.lower() for i in rule.match_institutions
+                ]:
                     # Update existing pattern
                     rule.pattern = pattern
                     rule.use_count += 1
@@ -291,6 +303,6 @@ class PatternStore:
         return {
             "total_patterns": len(self._patterns),
             "custom_patterns": sum(1 for p in self._patterns.values() if p.is_custom),
-            "total_renames": len(self._history),
+            "total_renames": self._total_renames,
             "by_type": type_counts,
         }

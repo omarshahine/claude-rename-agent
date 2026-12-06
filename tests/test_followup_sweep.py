@@ -1,0 +1,188 @@
+import asyncio
+import json
+from pathlib import Path
+import tomllib
+
+import pytest
+import typer
+from claude_agent_sdk import ResultMessage
+
+from rename_agent import agent, cli
+from rename_agent.tools import file_analyzer, file_renamer
+from rename_agent.patterns.pattern_store import PatternStore
+from rename_agent.models.document import DocumentInfo, DocumentType
+
+
+@pytest.mark.parametrize("filtered", [False, True])
+def test_empty_preview(tmp_path, capsys, filtered):
+    if filtered:
+        (tmp_path / "sample.txt").write_text("sample")
+    cli.preview(tmp_path, ".pdf" if filtered else None, False)
+    assert "No files found" in capsys.readouterr().out
+
+
+def test_preview_scanner_error(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(
+        cli, "list_files_in_directory", lambda *args: [{"error": "scan failed"}]
+    )
+    cli.preview(tmp_path, None, False)
+    assert "scan failed" in capsys.readouterr().out
+
+
+def test_batch_preview_reserves_destinations(tmp_path):
+    paths = [tmp_path / f"source{i}.txt" for i in range(3)]
+    for path in paths:
+        path.write_text("sample")
+    (tmp_path / "target.txt").write_text("existing")
+    renames = [{"file_path": str(path), "new_name": "target"} for path in paths]
+    preview = file_renamer.apply_batch_rename(renames, dry_run=True)
+    assert len({r["new_path"] for r in preview["results"]}) == 3
+    assert all(path.exists() for path in paths)
+    actual = file_renamer.apply_batch_rename(renames)
+    assert [r["new_path"] for r in preview["results"]] == [
+        r["new_path"] for r in actual["results"]
+    ]
+
+
+def test_mcp_image_contract(monkeypatch):
+    monkeypatch.setattr(
+        agent,
+        "analyze_file",
+        lambda _: {
+            "file_info": {"name": "sample.pdf", "size": 1},
+            "content_type": "pdf",
+            "image_base64": "c2FtcGxl",
+        },
+    )
+    result = asyncio.run(agent.tool_analyze_file.handler({"file_path": "sample.pdf"}))
+    from mcp.types import ImageContent
+
+    block = ImageContent.model_validate(result["content"][0])
+    assert block.model_dump(by_alias=True)["mimeType"] == "image/png"
+    assert block.data == "c2FtcGxl"
+
+
+@pytest.mark.parametrize("image", [None, b"sample"])
+def test_pdf_extraction_failure(tmp_path, monkeypatch, image):
+    path = tmp_path / "broken.pdf"
+    path.write_bytes(b"invalid pdf")
+    monkeypatch.setattr(file_analyzer, "extract_pdf_first_page_image", lambda _: image)
+    result = file_analyzer.analyze_file(str(path))
+    assert not result["text_content"]
+    assert result["extraction_error"]
+    assert result["analysis_ready"] is bool(image)
+
+
+def test_history_retention_and_lifetime_count(tmp_path):
+    store = PatternStore(str(tmp_path))
+    store._history = [{"new_name": "sample.txt"}] * 1000
+    store._total_renames = 1000
+    store.record_usage(
+        "missing",
+        DocumentInfo(
+            file_path="sample.txt",
+            original_name="sample.txt",
+            document_type=DocumentType.GENERAL,
+        ),
+        "renamed.txt",
+    )
+    assert len(store.get_history(2000)) == 1000
+    reopened = PatternStore(str(tmp_path))
+    assert reopened.get_history(2000) == store.get_history(2000)
+    assert (
+        reopened.get_stats()["total_renames"]
+        == store.get_stats()["total_renames"]
+        == 1001
+    )
+
+
+def test_legacy_history_count(tmp_path):
+    (tmp_path / "history.json").write_text(
+        json.dumps({"history": [{"new_name": "sample.txt"}]})
+    )
+    assert PatternStore(str(tmp_path)).get_stats()["total_renames"] == 1
+
+
+class FailedClient:
+    def __init__(self, **kwargs):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        pass
+
+    async def query(self, prompt):
+        pass
+
+    async def receive_response(self):
+        yield ResultMessage(
+            subtype="error_during_execution",
+            duration_ms=0,
+            duration_api_ms=0,
+            is_error=True,
+            num_turns=1,
+            session_id="synthetic",
+            result="Synthetic failure",
+        )
+
+
+def test_one_shot_failure_exits_nonzero(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(agent, "ClaudeSDKClient", FailedClient)
+    with pytest.raises(typer.Exit) as error:
+        cli.main(
+            type("Context", (), {"invoked_subcommand": None})(),
+            "test",
+            None,
+            None,
+            None,
+            str(tmp_path),
+            False,
+            False,
+        )
+    assert error.value.exit_code == 1
+    assert "Synthetic failure" in capsys.readouterr().out
+
+
+def test_interactive_failure_keeps_prompt(monkeypatch, capsys):
+    monkeypatch.setattr(agent, "ClaudeSDKClient", FailedClient)
+    inputs = iter(["test", "quit"])
+    monkeypatch.setattr(agent.console, "input", lambda _: next(inputs))
+    asyncio.run(agent.run_interactive_session())
+    output = capsys.readouterr().out
+    assert "Synthetic failure" in output
+    assert "Goodbye" in output
+
+
+def test_development_dependencies():
+    config = tomllib.loads(Path("pyproject.toml").read_text())
+    dev = config["project"]["optional-dependencies"]["dev"]
+    assert "pytest" in dev and "black" in dev
+
+
+def test_native_prerequisite_documented():
+    readme = Path("README.md").read_text()
+    assert "brew install libmagic" in readme
+    assert "apt-get install libmagic1" in readme
+
+
+def test_pdf_without_dependency(tmp_path, monkeypatch):
+    path = tmp_path / "sample.pdf"
+    path.write_bytes(b"sample")
+    monkeypatch.setattr(file_analyzer, "HAS_PYMUPDF", False)
+    result = file_analyzer.analyze_file(str(path))
+    assert not result["analysis_ready"]
+    assert not result["text_content"]
+    assert "PyMuPDF" in result["extraction_error"]
+
+
+def test_blank_pdf_without_rendered_image(tmp_path, monkeypatch):
+    path = tmp_path / "blank.pdf"
+    with file_analyzer.fitz.open() as document:
+        document.new_page()
+        document.save(path)
+    monkeypatch.setattr(file_analyzer, "extract_pdf_first_page_image", lambda _: None)
+    result = file_analyzer.analyze_file(str(path))
+    assert not result["text_content"]
+    assert not result["analysis_ready"]

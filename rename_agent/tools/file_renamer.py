@@ -24,16 +24,17 @@ def sanitize_filename(name: str) -> str:
 
     result = name
     for char in invalid_chars:
-        result = result.replace(char, '-')
+        result = result.replace(char, "-")
 
     # Remove leading/trailing whitespace and dots
-    result = result.strip().strip('.')
+    result = result.strip().strip(".")
 
     # Collapse multiple spaces/dashes
     import re
-    result = re.sub(r'\s+', ' ', result)
-    result = re.sub(r'-+', '-', result)
-    result = re.sub(r'\s*-\s*', ' - ', result)
+
+    result = re.sub(r"\s+", " ", result)
+    result = re.sub(r"-+", "-", result)
+    result = re.sub(r"\s*-\s*", " - ", result)
 
     # Ensure the filename isn't empty
     if not result:
@@ -42,7 +43,7 @@ def sanitize_filename(name: str) -> str:
     return result
 
 
-def get_unique_path(file_path: Path) -> Path:
+def get_unique_path(file_path: Path, reserved: Optional[set[Path]] = None) -> Path:
     """Get a unique path if the file already exists.
 
     Args:
@@ -51,7 +52,8 @@ def get_unique_path(file_path: Path) -> Path:
     Returns:
         A path that doesn't exist (may have number suffix)
     """
-    if not file_path.exists():
+    reserved = reserved or set()
+    if not file_path.exists() and file_path.resolve() not in reserved:
         return file_path
 
     base = file_path.stem
@@ -61,7 +63,7 @@ def get_unique_path(file_path: Path) -> Path:
     counter = 1
     while True:
         new_path = parent / f"{base} ({counter}){ext}"
-        if not new_path.exists():
+        if not new_path.exists() and new_path.resolve() not in reserved:
             return new_path
         counter += 1
         if counter > 1000:  # Safety limit
@@ -72,6 +74,7 @@ def preview_rename(
     file_path: str,
     new_name: str,
     destination_dir: Optional[str] = None,
+    reserved: Optional[set[Path]] = None,
 ) -> dict[str, Any]:
     """Preview a rename operation without executing it.
 
@@ -105,7 +108,7 @@ def preview_rename(
         new_path = source.parent / new_filename
 
     # Check for conflicts
-    unique_path = get_unique_path(new_path)
+    unique_path = get_unique_path(new_path, reserved)
     has_conflict = unique_path != new_path
 
     return {
@@ -201,6 +204,7 @@ def apply_batch_rename(
         Results dict with success count, failures, and details
     """
     results = []
+    reserved: set[Path] = set()
     success_count = 0
     failure_count = 0
 
@@ -209,11 +213,13 @@ def apply_batch_rename(
         new_name = rename.get("new_name")
 
         if not file_path or not new_name:
-            results.append({
-                "success": False,
-                "error": "Missing file_path or new_name",
-                "original": rename,
-            })
+            results.append(
+                {
+                    "success": False,
+                    "error": "Missing file_path or new_name",
+                    "original": rename,
+                }
+            )
             failure_count += 1
             continue
 
@@ -221,10 +227,11 @@ def apply_batch_rename(
         dest = rename.get("destination_dir", destination_dir)
 
         if dry_run:
-            preview = preview_rename(file_path, new_name, dest)
+            preview = preview_rename(file_path, new_name, dest, reserved)
             preview["dry_run"] = True
             results.append(preview)
             if "error" not in preview:
+                reserved.add(Path(preview["new_path"]).resolve())
                 success_count += 1
             else:
                 failure_count += 1
@@ -278,7 +285,9 @@ def create_rename_plan(
         doc = DocumentInfo(
             file_path=file_path,
             original_name=Path(file_path).name,
-            document_type=DocumentType.from_string(doc_info.get("document_type", "general")),
+            document_type=DocumentType.from_string(
+                doc_info.get("document_type", "general")
+            ),
             date=doc_info.get("date"),
             year=doc_info.get("year"),
             month=doc_info.get("month"),

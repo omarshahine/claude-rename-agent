@@ -9,18 +9,21 @@ from typing import Any, Optional
 # Try to import optional dependencies
 try:
     import fitz  # PyMuPDF
+
     HAS_PYMUPDF = True
 except ImportError:
     HAS_PYMUPDF = False
 
 try:
     from PIL import Image
+
     HAS_PIL = True
 except ImportError:
     HAS_PIL = False
 
 try:
     import magic
+
     HAS_MAGIC = True
 except ImportError:
     HAS_MAGIC = False
@@ -69,7 +72,12 @@ def get_file_info(file_path: str) -> dict[str, Any]:
     }
 
 
-def extract_pdf_text(file_path: str, max_pages: int = 3, max_chars: int = 30000) -> str:
+def extract_pdf_text(
+    file_path: str,
+    max_pages: int = 3,
+    max_chars: int = 30000,
+    errors: Optional[list[str]] = None,
+) -> str:
     """Extract text from a PDF file.
 
     Args:
@@ -81,7 +89,9 @@ def extract_pdf_text(file_path: str, max_pages: int = 3, max_chars: int = 30000)
         Extracted text content
     """
     if not HAS_PYMUPDF:
-        return "[PDF text extraction requires PyMuPDF. Install with: pip install pymupdf]"
+        if errors is not None:
+            errors.append("PDF text extraction requires PyMuPDF")
+        return ""
 
     try:
         doc = fitz.open(file_path)
@@ -97,23 +107,30 @@ def extract_pdf_text(file_path: str, max_pages: int = 3, max_chars: int = 30000)
             if total_chars + len(page_text) > max_chars:
                 remaining = max_chars - total_chars
                 if remaining > 100:
-                    text_parts.append(f"--- Page {page_num + 1} ---\n{page_text[:remaining]}\n[...truncated...]")
+                    text_parts.append(
+                        f"--- Page {page_num + 1} ---\n{page_text[:remaining]}\n[...truncated...]"
+                    )
                     pages_shown += 1
                 break
 
-            text_parts.append(f"--- Page {page_num + 1} ---\n{page_text}")
+            if page_text.strip():
+                text_parts.append(f"--- Page {page_num + 1} ---\n{page_text}")
             total_chars += len(page_text)
             pages_shown += 1
 
         total_pages = len(doc)
         doc.close()
 
-        if total_pages > pages_shown:
-            text_parts.append(f"\n[Document has {total_pages} pages, showing first {pages_shown}]")
+        if text_parts and total_pages > pages_shown:
+            text_parts.append(
+                f"\n[Document has {total_pages} pages, showing first {pages_shown}]"
+            )
 
         return "\n\n".join(text_parts)
     except Exception as e:
-        return f"[Error extracting PDF text: {e}]"
+        if errors is not None:
+            errors.append(str(e))
+        return ""
 
 
 def extract_pdf_first_page_image(file_path: str) -> Optional[bytes]:
@@ -173,6 +190,7 @@ def get_image_base64(file_path: str, max_size: int = 1024) -> Optional[str]:
 
         # Save to bytes
         import io
+
         buffer = io.BytesIO()
         img.save(buffer, format="JPEG", quality=85)
         return base64.b64encode(buffer.getvalue()).decode("utf-8")
@@ -206,14 +224,19 @@ def analyze_file(file_path: str) -> dict[str, Any]:
     # Handle PDFs
     if file_info["is_pdf"]:
         result["content_type"] = "pdf"
-        result["text_content"] = extract_pdf_text(file_path)
+        errors = []
+        result["text_content"] = extract_pdf_text(file_path, errors=errors)
+        if errors:
+            result["extraction_error"] = "; ".join(errors)
 
         # Also get first page as image for visual analysis
         img_bytes = extract_pdf_first_page_image(file_path)
         if img_bytes:
             result["image_base64"] = base64.b64encode(img_bytes).decode("utf-8")
 
-        result["analysis_ready"] = True
+        result["analysis_ready"] = bool(
+            result["text_content"] or result["image_base64"]
+        )
 
     # Handle images
     elif file_info["is_image"]:

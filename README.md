@@ -13,6 +13,21 @@ An AI-powered file renaming agent built with the Claude Agent SDK. It analyzes d
 - **Batch Processing**: Process multiple files at once with consistent naming
 - **History Tracking**: Keeps track of all renames for reference
 
+## Native prerequisite
+
+Install libmagic before installing the Python package:
+
+```bash
+# macOS (Homebrew)
+brew install libmagic
+# Debian / Ubuntu
+sudo apt-get install libmagic1
+# Fedora
+sudo dnf install file-libs
+```
+
+On Windows, install `python-magic-bin` to supply the native DLLs.
+
 ## Quick Install
 
 ```bash
