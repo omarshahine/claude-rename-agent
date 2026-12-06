@@ -54,6 +54,8 @@ class PatternStore:
                 with open(self.history_file, "r") as f:
                     data = json.load(f)
                     history = data.get("history", [])
+                    if not isinstance(history, list):
+                        history = []
                     count = data.get("total_renames")
                     self._total_renames = (
                         count

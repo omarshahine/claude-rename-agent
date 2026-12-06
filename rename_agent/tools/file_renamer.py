@@ -203,7 +203,10 @@ def preview_rename(
         new_path = source.parent / new_filename
 
     # Check for conflicts
-    unique_path = get_unique_path(new_path, _state=_state)
+    try:
+        unique_path = get_unique_path(new_path, _state=_state)
+    except ValueError as error:
+        return {"success": False, "error": str(error), "original_path": str(source)}
     has_conflict = unique_path != new_path
 
     result = {

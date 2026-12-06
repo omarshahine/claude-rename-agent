@@ -48,6 +48,25 @@ def test_batch_preview_reserves_destinations(tmp_path):
     ]
 
 
+def test_batch_suffix_exhaustion_keeps_results_and_continues(tmp_path):
+    renames = []
+    for index in range(1002):
+        source = tmp_path / f"source{index}.txt"
+        source.write_text("sample")
+        renames.append({"file_path": str(source), "new_name": "target"})
+    tail = tmp_path / "tail.txt"
+    tail.write_text("sample")
+    renames.append({"file_path": str(tail), "new_name": "unrelated"})
+    result = file_renamer.apply_batch_rename(renames, dry_run=True)
+    assert result["total"] == len(result["results"]) == 1003
+    assert result["success_count"] == 1002
+    assert result["failure_count"] == 1
+    assert all("error" not in item for item in result["results"][:1001])
+    assert "unique filename" in result["results"][1001]["error"]
+    assert result["results"][-1]["new_path"] == str(tmp_path / "unrelated.txt")
+    assert all(Path(item["file_path"]).exists() for item in renames)
+
+
 @pytest.mark.parametrize("reuse_created", [False, True])
 def test_batch_preview_tracks_removed_and_created_sources(tmp_path, reuse_created):
     (tmp_path / "a.txt").write_text("first")
@@ -367,6 +386,38 @@ def test_invalid_history_count_does_not_fail_after_rename(
     assert store.get_stats()["total_renames"] == 2
     assert len(store.get_history()) == 2
     assert PatternStore(str(data_dir)).get_stats()["total_renames"] == 2
+
+
+@pytest.mark.parametrize("history", [None, {}, "invalid", 7])
+@pytest.mark.parametrize("count", [None, "invalid", 17])
+def test_malformed_history_does_not_block_startup_or_usage(tmp_path, history, count):
+    (tmp_path / "history.json").write_text(
+        json.dumps(
+            {
+                "history": history,
+                "total_renames": count,
+            }
+        )
+    )
+    store = PatternStore(str(tmp_path))
+    assert store.get_all_patterns()
+    assert store.get_history() == []
+    expected_count = 17 if count == 17 else 0
+    assert store.get_stats()["total_renames"] == expected_count
+    store.record_usage(
+        "synthetic",
+        DocumentInfo(
+            file_path="sample.txt",
+            original_name="sample.txt",
+            document_type=DocumentType.GENERAL,
+        ),
+        "renamed.txt",
+    )
+    assert len(store.get_history()) == 1
+    assert store.get_stats()["total_renames"] == expected_count + 1
+    reopened = PatternStore(str(tmp_path))
+    assert reopened.get_history() == store.get_history()
+    assert reopened.get_stats()["total_renames"] == expected_count + 1
 
 
 class FailedClient:
