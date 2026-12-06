@@ -62,7 +62,7 @@ def print_banner():
     """Print the styled welcome banner."""
     console.print()
     # Split and skip empty first/last lines, but preserve indentation
-    lines = BANNER.split('\n')
+    lines = BANNER.split("\n")
     for line in lines[1:-1]:  # Skip first empty line and last empty line
         console.print(Text(line, style=Style(color="green")))
     console.print("  " + "─" * 54, style="dim")
@@ -72,11 +72,19 @@ def print_help_hint():
     """Print helpful hints for the user."""
     console.print()
     console.print(f"  [dim]Type your request, or try:[/dim]")
-    console.print(f"    [green]•[/green] [white]Rename these files in ~/Downloads[/white]")
-    console.print(f"    [green]•[/green] [white]Process my tax documents with pattern {{Year}} - {{Form Type}}[/white]")
-    console.print(f"    [green]•[/green] [white]Show me what patterns I have saved[/white]")
+    console.print(
+        f"    [green]•[/green] [white]Rename these files in ~/Downloads[/white]"
+    )
+    console.print(
+        f"    [green]•[/green] [white]Process my tax documents with pattern {{Year}} - {{Form Type}}[/white]"
+    )
+    console.print(
+        f"    [green]•[/green] [white]Show me what patterns I have saved[/white]"
+    )
     console.print()
-    console.print(f"  [dim]Commands: [green]/help[/green] [green]/stats[/green] [green]/history[/green] [green]/quit[/green][/dim]")
+    console.print(
+        f"  [dim]Commands: [green]/help[/green] [green]/stats[/green] [green]/history[/green] [green]/quit[/green][/dim]"
+    )
     console.print()
 
 
@@ -96,23 +104,27 @@ def main(
     ),
     files: Optional[Path] = typer.Option(
         None,
-        "--files", "-f",
+        "--files",
+        "-f",
         help="Path to file(s) or folder to process",
         exists=True,
     ),
     pattern: Optional[str] = typer.Option(
         None,
-        "--pattern", "-p",
+        "--pattern",
+        "-p",
         help="Naming pattern to use (e.g., '{Date:YYYY} - {Form Type} - {Institution}')",
     ),
     document_type: Optional[str] = typer.Option(
         None,
-        "--type", "-t",
+        "--type",
+        "-t",
         help="Document type (receipt, bill, tax_document, bank_statement, etc.)",
     ),
     data_dir: Optional[str] = typer.Option(
         None,
-        "--data-dir", "-d",
+        "--data-dir",
+        "-d",
         help="Custom directory for storing patterns and history",
     ),
     dry_run: bool = typer.Option(
@@ -122,7 +134,8 @@ def main(
     ),
     auto_approve: bool = typer.Option(
         False,
-        "--yes", "-y",
+        "--yes",
+        "-y",
         help="Auto-approve all rename operations",
     ),
 ):
@@ -179,7 +192,11 @@ def main(
         console.print()
         console.print(f"  [green]>[/green] [bold]{prompt}[/bold]")
         console.print()
-        asyncio.run(run_rename_agent(prompt, data_path, permission_mode))
+        try:
+            asyncio.run(run_rename_agent(prompt, data_path, permission_mode))
+        except RuntimeError as error:
+            console.print(f"Error: {error}", markup=False)
+            raise typer.Exit(code=1) from error
     else:
         # Interactive mode
         print_banner()
@@ -191,7 +208,8 @@ def main(
 def stats(
     data_dir: Optional[str] = typer.Option(
         None,
-        "--data-dir", "-d",
+        "--data-dir",
+        "-d",
         help="Custom data directory",
     ),
 ):
@@ -201,12 +219,14 @@ def stats(
 
     stats_data = get_pattern_stats()
 
-    console.print(Panel(
-        f"[bold]Total Patterns:[/bold] {stats_data['total_patterns']}\n"
-        f"[bold]Custom Patterns:[/bold] {stats_data['custom_patterns']}\n"
-        f"[bold]Total Renames:[/bold] {stats_data['total_renames']}",
-        title="Pattern Statistics",
-    ))
+    console.print(
+        Panel(
+            f"[bold]Total Patterns:[/bold] {stats_data['total_patterns']}\n"
+            f"[bold]Custom Patterns:[/bold] {stats_data['custom_patterns']}\n"
+            f"[bold]Total Renames:[/bold] {stats_data['total_renames']}",
+            title="Pattern Statistics",
+        )
+    )
 
     if stats_data.get("by_type"):
         table = Table(title="Usage by Document Type")
@@ -228,12 +248,14 @@ def stats(
 def history(
     limit: int = typer.Option(
         20,
-        "--limit", "-n",
+        "--limit",
+        "-n",
         help="Number of entries to show",
     ),
     data_dir: Optional[str] = typer.Option(
         None,
-        "--data-dir", "-d",
+        "--data-dir",
+        "-d",
         help="Custom data directory",
     ),
 ):
@@ -268,12 +290,14 @@ def history(
 def patterns(
     document_type: Optional[str] = typer.Option(
         None,
-        "--type", "-t",
+        "--type",
+        "-t",
         help="Filter by document type",
     ),
     data_dir: Optional[str] = typer.Option(
         None,
-        "--data-dir", "-d",
+        "--data-dir",
+        "-d",
         help="Custom data directory",
     ),
 ):
@@ -320,7 +344,11 @@ def types():
         table.add_row(
             t["type"],
             t["name"],
-            t["description"][:50] + "..." if len(t["description"]) > 50 else t["description"],
+            (
+                t["description"][:50] + "..."
+                if len(t["description"]) > 50
+                else t["description"]
+            ),
         )
 
     console.print(table)
@@ -335,12 +363,14 @@ def preview(
     ),
     extensions: Optional[str] = typer.Option(
         None,
-        "--ext", "-e",
+        "--ext",
+        "-e",
         help="File extensions to include (comma-separated, e.g., '.pdf,.jpg')",
     ),
     recursive: bool = typer.Option(
         False,
-        "--recursive", "-r",
+        "--recursive",
+        "-r",
         help="Scan subdirectories",
     ),
 ):
@@ -348,13 +378,21 @@ def preview(
     file_path = str(files.absolute())
 
     if files.is_file():
-        file_list = [{"name": files.name, "path": file_path, "size": files.stat().st_size}]
+        file_list = [
+            {"name": files.name, "path": file_path, "size": files.stat().st_size}
+        ]
     else:
         ext_list = [e.strip() for e in extensions.split(",")] if extensions else None
         file_list = list_files_in_directory(file_path, ext_list, recursive)
 
-    if not file_list or (len(file_list) == 1 and "error" in file_list[0]):
-        console.print(f"[red]Error: {file_list[0].get('error', 'No files found')}[/red]")
+    if not file_list:
+        console.print("No files found")
+        return
+
+    if len(file_list) == 1 and "error" in file_list[0]:
+        console.print(
+            f"[red]Error: {file_list[0].get('error', 'No files found')}[/red]"
+        )
         return
 
     table = Table(title=f"Files in {file_path}")
@@ -364,7 +402,11 @@ def preview(
 
     for f in file_list:
         size = f.get("size", 0)
-        size_str = f"{size / 1024:.1f} KB" if size < 1024 * 1024 else f"{size / (1024 * 1024):.1f} MB"
+        size_str = (
+            f"{size / 1024:.1f} KB"
+            if size < 1024 * 1024
+            else f"{size / (1024 * 1024):.1f} MB"
+        )
         table.add_row(
             f.get("name", "")[:50],
             f.get("extension", ""),

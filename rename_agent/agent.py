@@ -25,6 +25,7 @@ from claude_agent_sdk import (
     tool,
     create_sdk_mcp_server,
     AssistantMessage,
+    ResultMessage,
     TextBlock,
     ToolUseBlock,
 )
@@ -84,10 +85,10 @@ from .tools.file_renamer import (
 from .patterns.pattern_store import PatternStore
 from .models.document import DocumentType
 
-
 # ============================================================================
 # MCP Tool Definitions
 # ============================================================================
+
 
 @tool(
     "list_files",
@@ -97,26 +98,31 @@ from .models.document import DocumentType
         "properties": {
             "directory": {
                 "type": "string",
-                "description": "The full path to the directory to scan. REQUIRED."
+                "description": "The full path to the directory to scan. REQUIRED.",
             },
             "extensions": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Optional list of extensions to filter (e.g., ['.pdf', '.jpg'])"
+                "description": "Optional list of extensions to filter (e.g., ['.pdf', '.jpg'])",
             },
             "recursive": {
                 "type": "boolean",
-                "description": "Whether to scan subdirectories. Defaults to false."
-            }
+                "description": "Whether to scan subdirectories. Defaults to false.",
+            },
         },
-        "required": ["directory"]
-    }
+        "required": ["directory"],
+    },
 )
 async def tool_list_files(args: dict[str, Any]) -> dict[str, Any]:
     """List files in a directory."""
     directory = args.get("directory")
     if not directory:
-        return {"content": [{"type": "text", "text": "Error: directory parameter is required"}], "is_error": True}
+        return {
+            "content": [
+                {"type": "text", "text": "Error: directory parameter is required"}
+            ],
+            "is_error": True,
+        }
 
     extensions = args.get("extensions")
     recursive = args.get("recursive", False)
@@ -124,17 +130,17 @@ async def tool_list_files(args: dict[str, Any]) -> dict[str, Any]:
     files = list_files_in_directory(directory, extensions, recursive)
 
     if not files:
-        return {"content": [{"type": "text", "text": f"No files found in: {directory}"}]}
+        return {
+            "content": [{"type": "text", "text": f"No files found in: {directory}"}]
+        }
 
     if files and "error" in files[0]:
-        return {"content": [{"type": "text", "text": f"Error: {files[0]['error']}"}], "is_error": True}
+        return {
+            "content": [{"type": "text", "text": f"Error: {files[0]['error']}"}],
+            "is_error": True,
+        }
 
-    return {
-        "content": [{
-            "type": "text",
-            "text": json.dumps(files, indent=2)
-        }]
-    }
+    return {"content": [{"type": "text", "text": json.dumps(files, indent=2)}]}
 
 
 @tool(
@@ -145,22 +151,28 @@ async def tool_list_files(args: dict[str, Any]) -> dict[str, Any]:
         "properties": {
             "file_path": {
                 "type": "string",
-                "description": "The full path to the file to analyze. REQUIRED."
+                "description": "The full path to the file to analyze. REQUIRED.",
             }
         },
-        "required": ["file_path"]
-    }
+        "required": ["file_path"],
+    },
 )
 async def tool_analyze_file(args: dict[str, Any]) -> dict[str, Any]:
     """Analyze a single file."""
     file_path = args.get("file_path")
     if not file_path:
-        return {"content": [{"type": "text", "text": "Error: file_path is required"}], "is_error": True}
+        return {
+            "content": [{"type": "text", "text": "Error: file_path is required"}],
+            "is_error": True,
+        }
 
     result = analyze_file(file_path)
 
     if "error" in result:
-        return {"content": [{"type": "text", "text": f"Error: {result['error']}"}], "is_error": True}
+        return {
+            "content": [{"type": "text", "text": f"Error: {result['error']}"}],
+            "is_error": True,
+        }
 
     # Return text content and/or image for Claude to analyze
     content = []
@@ -171,28 +183,41 @@ async def tool_analyze_file(args: dict[str, Any]) -> dict[str, Any]:
         if len(text) > 50000:
             text = text[:50000] + "\n\n[...truncated due to size...]"
 
-        content.append({
-            "type": "text",
-            "text": f"File: {result['file_info']['name']}\nType: {result['content_type']}\n\nContent:\n{text}"
-        })
+        content.append(
+            {
+                "type": "text",
+                "text": f"File: {result['file_info']['name']}\nType: {result['content_type']}\n\nContent:\n{text}",
+            }
+        )
 
     # Skip image for large files to avoid buffer issues
     file_size = result.get("file_info", {}).get("size", 0)
     if result.get("image_base64") and file_size < MAX_BUFFER_SIZE:
-        content.append({
-            "type": "image",
-            "source": {
-                "type": "base64",
-                "media_type": "image/png" if result["content_type"] == "pdf" else "image/jpeg",
-                "data": result["image_base64"]
+        content.append(
+            {
+                "type": "image",
+                "mimeType": (
+                    "image/png" if result["content_type"] == "pdf" else "image/jpeg"
+                ),
+                "data": result["image_base64"],
             }
-        })
+        )
 
     if not content:
-        content.append({
-            "type": "text",
-            "text": f"File info: {json.dumps(result['file_info'], indent=2)}\n\nCould not extract content for analysis."
-        })
+        content.append(
+            {
+                "type": "text",
+                "text": f"File info: {json.dumps(result['file_info'], indent=2)}\n\nCould not extract content for analysis.",
+            }
+        )
+
+    if result.get("extraction_error"):
+        content.append(
+            {
+                "type": "text",
+                "text": f"PDF extraction diagnostic: {result['extraction_error']}",
+            }
+        )
 
     return {"content": content}
 
@@ -200,7 +225,7 @@ async def tool_analyze_file(args: dict[str, Any]) -> dict[str, Any]:
 @tool(
     "list_document_types",
     "List all supported document types with descriptions and keywords.",
-    {}
+    {},
 )
 async def tool_list_document_types(args: dict[str, Any]) -> dict[str, Any]:
     """List document types."""
@@ -211,7 +236,7 @@ async def tool_list_document_types(args: dict[str, Any]) -> dict[str, Any]:
 @tool(
     "get_patterns",
     "Get naming patterns, optionally filtered by document type.",
-    {"document_type": str}  # Optional
+    {"document_type": str},  # Optional
 )
 async def tool_get_patterns(args: dict[str, Any]) -> dict[str, Any]:
     """Get patterns."""
@@ -231,7 +256,7 @@ async def tool_get_patterns(args: dict[str, Any]) -> dict[str, Any]:
         "match_keywords": list,
         "match_institutions": list,
         "priority": int,
-    }
+    },
 )
 async def tool_add_pattern(args: dict[str, Any]) -> dict[str, Any]:
     """Add a new pattern."""
@@ -254,7 +279,7 @@ async def tool_add_pattern(args: dict[str, Any]) -> dict[str, Any]:
         "document_type": str,
         "pattern": str,
         "institution": str,
-    }
+    },
 )
 async def tool_learn_pattern(args: dict[str, Any]) -> dict[str, Any]:
     """Learn a new pattern."""
@@ -263,7 +288,11 @@ async def tool_learn_pattern(args: dict[str, Any]) -> dict[str, Any]:
         pattern=args.get("pattern"),
         institution=args.get("institution"),
     )
-    return {"content": [{"type": "text", "text": f"Learned pattern: {json.dumps(result, indent=2)}"}]}
+    return {
+        "content": [
+            {"type": "text", "text": f"Learned pattern: {json.dumps(result, indent=2)}"}
+        ]
+    }
 
 
 @tool(
@@ -273,7 +302,7 @@ async def tool_learn_pattern(args: dict[str, Any]) -> dict[str, Any]:
         "file_path": str,
         "new_name": str,
         "destination_dir": str,
-    }
+    },
 )
 async def tool_preview_rename(args: dict[str, Any]) -> dict[str, Any]:
     """Preview rename."""
@@ -294,7 +323,7 @@ async def tool_preview_rename(args: dict[str, Any]) -> dict[str, Any]:
         "destination_dir": str,
         "pattern_id": str,
         "document_type": str,
-    }
+    },
 )
 async def tool_apply_rename(args: dict[str, Any]) -> dict[str, Any]:
     """Apply rename."""
@@ -317,7 +346,7 @@ async def tool_apply_rename(args: dict[str, Any]) -> dict[str, Any]:
         "pattern_id": str,
         "document_type": str,
         "dry_run": bool,
-    }
+    },
 )
 async def tool_apply_batch_rename(args: dict[str, Any]) -> dict[str, Any]:
     """Apply batch rename."""
@@ -337,7 +366,7 @@ async def tool_apply_batch_rename(args: dict[str, Any]) -> dict[str, Any]:
     {
         "pattern": str,
         "document_info": dict,  # {date, merchant, amount, institution, etc.}
-    }
+    },
 )
 async def tool_apply_pattern(args: dict[str, Any]) -> dict[str, Any]:
     """Apply a pattern to document info."""
@@ -351,7 +380,7 @@ async def tool_apply_pattern(args: dict[str, Any]) -> dict[str, Any]:
 @tool(
     "get_rename_history",
     "Get recent rename history to see what patterns have been used.",
-    {"limit": int}
+    {"limit": int},
 )
 async def tool_get_history(args: dict[str, Any]) -> dict[str, Any]:
     """Get rename history."""
@@ -359,11 +388,7 @@ async def tool_get_history(args: dict[str, Any]) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": json.dumps(history, indent=2)}]}
 
 
-@tool(
-    "get_pattern_stats",
-    "Get statistics about pattern usage.",
-    {}
-)
+@tool("get_pattern_stats", "Get statistics about pattern usage.", {})
 async def tool_get_stats(args: dict[str, Any]) -> dict[str, Any]:
     """Get pattern stats."""
     stats = get_pattern_stats()
@@ -373,6 +398,7 @@ async def tool_get_stats(args: dict[str, Any]) -> dict[str, Any]:
 # ============================================================================
 # MCP Server Creation
 # ============================================================================
+
 
 def create_rename_mcp_server():
     """Create the MCP server with all rename agent tools."""
@@ -392,7 +418,7 @@ def create_rename_mcp_server():
             tool_apply_pattern,
             tool_get_history,
             tool_get_stats,
-        ]
+        ],
     )
 
 
@@ -466,6 +492,7 @@ You should:
 # Main Agent Functions
 # ============================================================================
 
+
 async def run_rename_agent(
     prompt: str,
     data_dir: Optional[str] = None,
@@ -498,6 +525,12 @@ async def run_rename_agent(
     async with ClaudeSDKClient(options=options) as client:
         await client.query(prompt)
         async for message in client.receive_response():
+            if isinstance(message, ResultMessage) and message.is_error:
+                raise RuntimeError(
+                    message.result
+                    or "; ".join(getattr(message, "errors", None) or [])
+                    or message.subtype
+                )
             if isinstance(message, AssistantMessage):
                 for block in message.content:
                     if isinstance(block, TextBlock):
@@ -506,7 +539,9 @@ async def run_rename_agent(
                     elif isinstance(block, ToolUseBlock):
                         # Styled tool usage indicator
                         tool_name = block.name.replace("mcp__rename__", "")
-                        console.print(f"  [dim]●[/dim] [green]{tool_name}[/green]", end=" ")
+                        console.print(
+                            f"  [dim]●[/dim] [green]{tool_name}[/green]", end=" "
+                        )
 
 
 async def run_interactive_session(
@@ -551,7 +586,9 @@ async def run_interactive_session(
                 if user_input.lower() in ("/help", "help"):
                     console.print()
                     console.print("  [dim]Commands:[/dim]")
-                    console.print("    [green]/stats[/green]   - Show pattern statistics")
+                    console.print(
+                        "    [green]/stats[/green]   - Show pattern statistics"
+                    )
                     console.print("    [green]/history[/green] - Show rename history")
                     console.print("    [green]/quit[/green]    - Exit the agent")
                     continue
@@ -563,6 +600,16 @@ async def run_interactive_session(
 
                 console.print()
                 async for message in client.receive_response():
+                    if isinstance(message, ResultMessage) and message.is_error:
+                        console.print(
+                            "Error: "
+                            + (
+                                message.result
+                                or "; ".join(getattr(message, "errors", None) or [])
+                                or message.subtype
+                            ),
+                            markup=False,
+                        )
                     if isinstance(message, AssistantMessage):
                         for block in message.content:
                             if isinstance(block, TextBlock):
@@ -571,7 +618,10 @@ async def run_interactive_session(
                             elif isinstance(block, ToolUseBlock):
                                 # Styled tool usage indicator
                                 tool_name = block.name.replace("mcp__rename__", "")
-                                console.print(f"  [dim]●[/dim] [green]{tool_name}[/green]", end=" ")
+                                console.print(
+                                    f"  [dim]●[/dim] [green]{tool_name}[/green]",
+                                    end=" ",
+                                )
 
             except KeyboardInterrupt:
                 console.print()

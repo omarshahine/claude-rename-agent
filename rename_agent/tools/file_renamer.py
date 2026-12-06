@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import unicodedata
 from pathlib import Path
 from typing import Any, Optional
 
@@ -24,16 +25,17 @@ def sanitize_filename(name: str) -> str:
 
     result = name
     for char in invalid_chars:
-        result = result.replace(char, '-')
+        result = result.replace(char, "-")
 
     # Remove leading/trailing whitespace and dots
-    result = result.strip().strip('.')
+    result = result.strip().strip(".")
 
     # Collapse multiple spaces/dashes
     import re
-    result = re.sub(r'\s+', ' ', result)
-    result = re.sub(r'-+', '-', result)
-    result = re.sub(r'\s*-\s*', ' - ', result)
+
+    result = re.sub(r"\s+", " ", result)
+    result = re.sub(r"-+", "-", result)
+    result = re.sub(r"\s*-\s*", " - ", result)
 
     # Ensure the filename isn't empty
     if not result:
@@ -42,7 +44,91 @@ def sanitize_filename(name: str) -> str:
     return result
 
 
-def get_unique_path(file_path: Path) -> Path:
+def _case_sensitive(directory: Path) -> Optional[bool]:
+    """Determine lookup behavior inside this directory, including mount points."""
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        entries = []
+    names = {entry.name for entry in entries}
+    for entry in entries:
+        if entry.is_symlink():
+            continue
+        alternate = entry.with_name(entry.name.swapcase())
+        if alternate != entry:
+            if alternate.name in names:
+                return True  # Distinct entries can be hardlinks to the same inode.
+            return not (alternate.exists() and entry.samefile(alternate))
+    # Never create probe files during a dry run. Report missing lookup evidence.
+    return None
+
+
+class _PreviewState:
+    """Virtual directory entries and cached filesystem lookups for one batch."""
+
+    def __init__(self):
+        self.reserved: set[str] = set()
+        self.vacated: set[str] = set()
+        self.keys: dict[Path, str] = {}
+        self.directories: dict[Path, tuple[Path, Optional[bool]]] = {}
+        self.symlinks: dict[str, Path] = {}
+
+    def key(self, path: Path) -> str:
+        if path not in self.keys:
+            if path.parent not in self.directories:
+                parent = path.parent.resolve()
+                self.directories[path.parent] = (parent, _case_sensitive(parent))
+            parent, sensitive = self.directories[path.parent]
+            # Moving a symlink moves its directory entry, not its target.
+            value = str(parent / path.name)
+            self.keys[path] = (
+                value
+                if sensitive is not False
+                else unicodedata.normalize("NFD", value).casefold()
+            )
+        return self.keys[path]
+
+    def exists(self, path: Path, seen: Optional[set[str]] = None) -> bool:
+        key = self.key(path)
+        seen = set() if seen is None else seen
+        if key in seen:
+            return False
+        seen.add(key)
+        if key in self.reserved:
+            target = self.symlinks.get(key)
+            if target is None:
+                return True
+        elif key in self.vacated:
+            return False
+        else:
+            target = path.readlink() if path.is_symlink() else None
+        if target is not None:
+            target = target if target.is_absolute() else path.parent / target
+            return self.exists(target, seen)
+        return path.exists()
+
+    def move(self, source: Path, destination: Path):
+        key = self.key(source)
+        if key in self.reserved:
+            target = self.symlinks.pop(key, None)
+        else:
+            target = source.readlink() if source.is_symlink() else None
+        self.reserved.discard(key)
+        self.vacated.add(key)
+        destination_key = self.key(destination)
+        self.reserved.add(destination_key)
+        if target is not None:
+            self.symlinks[destination_key] = target
+        else:
+            self.symlinks.pop(destination_key, None)
+
+
+def get_unique_path(
+    file_path: Path,
+    reserved: Optional[set[Path]] = None,
+    vacated: Optional[set[Path]] = None,
+    _state: Optional[_PreviewState] = None,
+) -> Path:
     """Get a unique path if the file already exists.
 
     Args:
@@ -51,7 +137,12 @@ def get_unique_path(file_path: Path) -> Path:
     Returns:
         A path that doesn't exist (may have number suffix)
     """
-    if not file_path.exists():
+    if _state is None and (reserved or vacated):
+        _state = _PreviewState()
+        _state.reserved.update(_state.key(path) for path in reserved or set())
+        _state.vacated.update(_state.key(path) for path in vacated or set())
+    exists = _state.exists if _state is not None else Path.exists
+    if not exists(file_path):
         return file_path
 
     base = file_path.stem
@@ -61,7 +152,7 @@ def get_unique_path(file_path: Path) -> Path:
     counter = 1
     while True:
         new_path = parent / f"{base} ({counter}){ext}"
-        if not new_path.exists():
+        if not exists(new_path):
             return new_path
         counter += 1
         if counter > 1000:  # Safety limit
@@ -72,6 +163,9 @@ def preview_rename(
     file_path: str,
     new_name: str,
     destination_dir: Optional[str] = None,
+    reserved: Optional[set[Path]] = None,
+    vacated: Optional[set[Path]] = None,
+    _state: Optional[_PreviewState] = None,
 ) -> dict[str, Any]:
     """Preview a rename operation without executing it.
 
@@ -85,7 +179,11 @@ def preview_rename(
     """
     source = Path(file_path)
 
-    if not source.exists():
+    if _state is None and (reserved or vacated):
+        _state = _PreviewState()
+        _state.reserved.update(_state.key(path) for path in reserved or set())
+        _state.vacated.update(_state.key(path) for path in vacated or set())
+    if not (_state.exists(source) if _state is not None else source.exists()):
         return {"error": f"File not found: {file_path}"}
 
     # Sanitize the new name
@@ -105,10 +203,13 @@ def preview_rename(
         new_path = source.parent / new_filename
 
     # Check for conflicts
-    unique_path = get_unique_path(new_path)
+    try:
+        unique_path = get_unique_path(new_path, _state=_state)
+    except ValueError as error:
+        return {"success": False, "error": str(error), "original_path": str(source)}
     has_conflict = unique_path != new_path
 
-    return {
+    result = {
         "original_path": str(source),
         "original_name": source.name,
         "new_name": new_filename,
@@ -117,6 +218,12 @@ def preview_rename(
         "has_conflict": has_conflict,
         "conflict_resolution": str(unique_path) if has_conflict else None,
     }
+    if _state is not None and _state.directories[new_path.parent][1] is None:
+        result["case_policy"] = "unknown"
+        result["warning"] = (
+            "Destination case policy is unknown; case-only collisions cannot be predicted."
+        )
+    return result
 
 
 def apply_rename(
@@ -201,6 +308,7 @@ def apply_batch_rename(
         Results dict with success count, failures, and details
     """
     results = []
+    state = _PreviewState() if dry_run else None
     success_count = 0
     failure_count = 0
 
@@ -209,11 +317,13 @@ def apply_batch_rename(
         new_name = rename.get("new_name")
 
         if not file_path or not new_name:
-            results.append({
-                "success": False,
-                "error": "Missing file_path or new_name",
-                "original": rename,
-            })
+            results.append(
+                {
+                    "success": False,
+                    "error": "Missing file_path or new_name",
+                    "original": rename,
+                }
+            )
             failure_count += 1
             continue
 
@@ -221,10 +331,11 @@ def apply_batch_rename(
         dest = rename.get("destination_dir", destination_dir)
 
         if dry_run:
-            preview = preview_rename(file_path, new_name, dest)
+            preview = preview_rename(file_path, new_name, dest, _state=state)
             preview["dry_run"] = True
             results.append(preview)
             if "error" not in preview:
+                state.move(Path(file_path), Path(preview["new_path"]))
                 success_count += 1
             else:
                 failure_count += 1
@@ -278,7 +389,9 @@ def create_rename_plan(
         doc = DocumentInfo(
             file_path=file_path,
             original_name=Path(file_path).name,
-            document_type=DocumentType.from_string(doc_info.get("document_type", "general")),
+            document_type=DocumentType.from_string(
+                doc_info.get("document_type", "general")
+            ),
             date=doc_info.get("date"),
             year=doc_info.get("year"),
             month=doc_info.get("month"),
