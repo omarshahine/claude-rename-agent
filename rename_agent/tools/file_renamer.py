@@ -75,9 +75,23 @@ class _PreviewState:
         self.directory_aliases: dict[tuple[str, str], Path] = {}
         self.parents: dict[str, Path] = {}
         self.changed_parents: set[str] = set()
+        self.parent_identities: dict[str, str] = {}
+        self.inodes: dict[tuple[int, int], str] = {}
+
+    def parent_identity(self, parent: Path) -> str:
+        """Unify filesystem aliases without folding distinct parent directories."""
+        spelling = str(parent)
+        if spelling not in self.parent_identities:
+            try:
+                info = parent.stat()
+                identity = self.inodes.setdefault((info.st_dev, info.st_ino), spelling)
+            except OSError:
+                identity = spelling
+            self.parent_identities[spelling] = identity
+        return self.parent_identities[spelling]
 
     def _entry_key(self, parent: Path, name: str) -> tuple[str, str]:
-        identity = str(parent)
+        identity = self.parent_identity(parent)
         if identity not in self.directories:
             self.directories[identity] = (parent, _case_sensitive(parent))
         sensitive = self.directories[identity][1]
@@ -100,7 +114,7 @@ class _PreviewState:
             parent = self.directory(path.absolute().parent, depth)
             key = (
                 self._entry_key(parent, path.name)
-                if str(parent) in self.changed_parents
+                if self.parent_identity(parent) in self.changed_parents
                 else None
             )
             if key in self.vacated and key not in self.reserved:
@@ -276,7 +290,10 @@ def preview_rename(
     }
     if (
         _state is not None
-        and _state.directories[str(_state.directory(new_path.parent))][1] is None
+        and _state.directories[
+            _state.parent_identity(_state.directory(new_path.parent))
+        ][1]
+        is None
     ):
         result["case_policy"] = "unknown"
         result["warning"] = (

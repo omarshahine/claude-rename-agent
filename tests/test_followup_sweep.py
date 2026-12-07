@@ -572,6 +572,33 @@ def test_preview_cache_preserves_spelling(tmp_path, monkeypatch):
     assert state.key(upper) != state.key(lower)
 
 
+def test_batch_preview_parent_case_aliases(tmp_path):
+    destination = tmp_path / "Folder"
+    destination.mkdir()
+    alternate = tmp_path / "fOLDER"
+    if not alternate.is_dir():
+        pytest.skip("Requires case-insensitive directory lookup")
+    (destination / "Sample.txt").write_text("case-policy evidence")
+    renames = []
+    for index, parent in enumerate([destination, alternate]):
+        source = tmp_path / f"source{index}.txt"
+        source.write_text("sample")
+        renames.append(
+            {
+                "file_path": str(source),
+                "new_name": "report",
+                "destination_dir": str(parent),
+            }
+        )
+    preview = file_renamer.apply_batch_rename(renames, dry_run=True)
+    actual = file_renamer.apply_batch_rename(renames)
+    assert preview["success_count"] == actual["success_count"] == 2
+    assert [r["new_path"] for r in preview["results"]] == [
+        r["new_path"] for r in actual["results"]
+    ]
+    assert preview["results"][1]["has_conflict"]
+
+
 @pytest.mark.parametrize("sensitive", [False, True])
 def test_preview_keeps_directory_identity_separate(tmp_path, monkeypatch, sensitive):
     class CaseIgnoringPath(type(tmp_path)):
