@@ -55,7 +55,7 @@ def _case_sensitive(directory: Path) -> Optional[bool]:
         if entry.is_symlink():
             continue
         alternate = entry.with_name(entry.name.swapcase())
-        if alternate != entry:
+        if alternate.name != entry.name:
             if alternate.name in names:
                 return True  # Distinct entries can be hardlinks to the same inode.
             return not (alternate.exists() and entry.samefile(alternate))
@@ -67,29 +67,88 @@ class _PreviewState:
     """Virtual directory entries and cached filesystem lookups for one batch."""
 
     def __init__(self):
-        self.reserved: set[str] = set()
-        self.vacated: set[str] = set()
-        self.keys: dict[Path, str] = {}
-        self.directories: dict[Path, tuple[Path, Optional[bool]]] = {}
-        self.symlinks: dict[str, Path] = {}
+        self.reserved: set[tuple[str, str]] = set()
+        self.vacated: set[tuple[str, str]] = set()
+        self.keys: dict[str, tuple[str, str]] = {}
+        self.directories: dict[str, tuple[Path, Optional[bool]]] = {}
+        self.symlinks: dict[tuple[str, str], Path] = {}
+        self.directory_aliases: dict[tuple[str, str], Path] = {}
+        self.parents: dict[str, Path] = {}
+        self.changed_parents: set[str] = set()
+        self.parent_identities: dict[str, str] = {}
+        self.inodes: dict[tuple[int, int], str] = {}
 
-    def key(self, path: Path) -> str:
-        if path not in self.keys:
-            if path.parent not in self.directories:
-                parent = path.parent.resolve()
-                self.directories[path.parent] = (parent, _case_sensitive(parent))
-            parent, sensitive = self.directories[path.parent]
-            # Moving a symlink moves its directory entry, not its target.
-            value = str(parent / path.name)
-            self.keys[path] = (
-                value
-                if sensitive is not False
-                else unicodedata.normalize("NFD", value).casefold()
+    def parent_identity(self, parent: Path) -> str:
+        """Unify filesystem aliases without folding distinct parent directories."""
+        spelling = str(parent)
+        if spelling not in self.parent_identities:
+            try:
+                info = parent.stat()
+                identity = self.inodes.setdefault((info.st_dev, info.st_ino), spelling)
+            except OSError:
+                identity = spelling
+            self.parent_identities[spelling] = identity
+        return self.parent_identities[spelling]
+
+    def _entry_key(self, parent: Path, name: str) -> tuple[str, str]:
+        identity = self.parent_identity(parent)
+        if identity not in self.directories:
+            self.directories[identity] = (parent, _case_sensitive(parent))
+        sensitive = self.directories[identity][1]
+        if sensitive is False:
+            name = unicodedata.normalize("NFD", name).casefold()
+        return identity, name
+
+    def directory(self, path: Path, depth: int = 0) -> Path:
+        """Resolve directory components through the current virtual symlinks."""
+        if depth > 40:
+            raise OSError("Too many directory symlinks")
+        spelling = str(path.absolute())
+        if spelling in self.parents:
+            return self.parents[spelling]
+        if not self.vacated:
+            resolved = path.resolve()
+        elif str(path.parent) == str(path):
+            resolved = path
+        else:
+            parent = self.directory(path.absolute().parent, depth)
+            key = (
+                self._entry_key(parent, path.name)
+                if self.parent_identity(parent) in self.changed_parents
+                else None
             )
-        return self.keys[path]
+            if key in self.vacated and key not in self.reserved:
+                raise FileNotFoundError("Directory was moved earlier in the batch")
+            entry = parent / path.name
+            target = self.symlinks.get(key)
+            if target is None and key not in self.reserved and entry.is_symlink():
+                target = entry.readlink()
+            if key in self.directory_aliases:
+                resolved = self.directory_aliases[key]
+            elif target is not None:
+                target = target if target.is_absolute() else path.parent / target
+                resolved = self.directory(target, depth + 1)
+            else:
+                resolved = entry.resolve()
+        self.parents[spelling] = resolved
+        return resolved
 
-    def exists(self, path: Path, seen: Optional[set[str]] = None) -> bool:
-        key = self.key(path)
+    def key(self, path: Path) -> tuple[str, str]:
+        spelling = str(path)
+        if spelling not in self.keys:
+            self.keys[spelling] = self._entry_key(
+                self.directory(path.parent), path.name
+            )
+        return self.keys[spelling]
+
+    def exists(self, path: Path, seen: Optional[set[tuple[str, str]]] = None) -> bool:
+        try:
+            key = self.key(path)
+        except OSError:
+            return False
+        # Use the virtual parent for live lookups as well as reservations.
+        logical_path = path
+        path = self.directory(path.parent) / path.name
         seen = set() if seen is None else seen
         if key in seen:
             return False
@@ -103,24 +162,35 @@ class _PreviewState:
         else:
             target = path.readlink() if path.is_symlink() else None
         if target is not None:
-            target = target if target.is_absolute() else path.parent / target
+            target = target if target.is_absolute() else logical_path.parent / target
             return self.exists(target, seen)
         return path.exists()
 
     def move(self, source: Path, destination: Path):
         key = self.key(source)
+        directory = self.directory_aliases.pop(key, None)
         if key in self.reserved:
             target = self.symlinks.pop(key, None)
         else:
-            target = source.readlink() if source.is_symlink() else None
+            entry = self.directory(source.parent) / source.name
+            target = entry.readlink() if entry.is_symlink() else None
+            if target is None and entry.is_dir():
+                directory = entry
         self.reserved.discard(key)
         self.vacated.add(key)
         destination_key = self.key(destination)
+        self.changed_parents.update((key[0], destination_key[0]))
         self.reserved.add(destination_key)
+        self.symlinks.pop(destination_key, None)
+        self.directory_aliases.pop(destination_key, None)
         if target is not None:
             self.symlinks[destination_key] = target
+        elif directory is not None:
+            self.directory_aliases[destination_key] = directory
         else:
-            self.symlinks.pop(destination_key, None)
+            return
+        self.keys.clear()
+        self.parents.clear()
 
 
 def get_unique_path(
@@ -196,7 +266,7 @@ def preview_rename(
     # Determine destination
     if destination_dir:
         dest_path = Path(destination_dir)
-        if not dest_path.exists():
+        if not (_state.exists(dest_path) if _state is not None else dest_path.exists()):
             return {"error": f"Destination directory not found: {destination_dir}"}
         new_path = dest_path / new_filename
     else:
@@ -218,7 +288,13 @@ def preview_rename(
         "has_conflict": has_conflict,
         "conflict_resolution": str(unique_path) if has_conflict else None,
     }
-    if _state is not None and _state.directories[new_path.parent][1] is None:
+    if (
+        _state is not None
+        and _state.directories[
+            _state.parent_identity(_state.directory(new_path.parent))
+        ][1]
+        is None
+    ):
         result["case_policy"] = "unknown"
         result["warning"] = (
             "Destination case policy is unknown; case-only collisions cannot be predicted."

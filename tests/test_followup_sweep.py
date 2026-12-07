@@ -503,3 +503,120 @@ def test_blank_pdf_without_rendered_image(tmp_path, monkeypatch):
     result = file_analyzer.analyze_file(str(path))
     assert not result["text_content"]
     assert not result["analysis_ready"]
+
+
+@pytest.mark.parametrize("use_new_parent", [False, True])
+@pytest.mark.parametrize("explicit_destination", [False, True])
+@pytest.mark.parametrize("symlink", [False, True])
+def test_batch_preview_directory_move(
+    tmp_path, use_new_parent, explicit_destination, symlink
+):
+    target = tmp_path / "documents"
+    target.mkdir()
+    (target / "doc.txt").write_text("sample")
+    alias = tmp_path / "alias"
+    if symlink:
+        alias.symlink_to(target.name, target_is_directory=True)
+    else:
+        target.rename(alias)
+    parent = tmp_path / ("archive" if use_new_parent else "alias")
+    second = {"file_path": str(parent / "doc.txt"), "new_name": "renamed"}
+    if explicit_destination:
+        second["destination_dir"] = str(parent)
+    (alias / "marker.txt").write_text("marker")
+    renames = [
+        {"file_path": str(alias / "marker.txt"), "new_name": "cached"},
+        {"file_path": str(alias), "new_name": "archive"},
+        second,
+    ]
+    preview = file_renamer.apply_batch_rename(renames, dry_run=True)
+    assert alias.is_dir() and not (tmp_path / "archive").exists()
+    actual = file_renamer.apply_batch_rename(renames)
+    assert (
+        preview["success_count"]
+        == actual["success_count"]
+        == (3 if use_new_parent else 2)
+    )
+    for predicted, applied in zip(preview["results"], actual["results"]):
+        assert ("error" in predicted) == ("error" in applied)
+        if "error" not in predicted:
+            assert predicted["new_path"] == applied["new_path"]
+
+
+def test_case_policy_ignores_path_equality(tmp_path):
+    class CaseIgnoringPath(type(tmp_path)):
+        def __eq__(self, other):
+            return str(self).casefold() == str(other).casefold()
+
+        def __hash__(self):
+            return hash(str(self).casefold())
+
+    (tmp_path / "Sample.txt").write_text("sample")
+    directory = CaseIgnoringPath(tmp_path)
+    expected = not (tmp_path / "sAMPLE.TXT").exists()
+    assert file_renamer._case_sensitive(directory) is expected
+
+
+def test_preview_cache_preserves_spelling(tmp_path, monkeypatch):
+    class CaseIgnoringPath(type(tmp_path)):
+        def __eq__(self, other):
+            return str(self).casefold() == str(other).casefold()
+
+        def __hash__(self):
+            return hash(str(self).casefold())
+
+    monkeypatch.setattr(file_renamer, "_case_sensitive", lambda _: True)
+    state = file_renamer._PreviewState()
+    upper = CaseIgnoringPath(tmp_path / "Receipt.txt")
+    lower = CaseIgnoringPath(tmp_path / "receipt.txt")
+    assert state.key(upper) != state.key(lower)
+
+
+def test_batch_preview_parent_case_aliases(tmp_path):
+    destination = tmp_path / "Folder"
+    destination.mkdir()
+    alternate = tmp_path / "fOLDER"
+    if not alternate.is_dir():
+        pytest.skip("Requires case-insensitive directory lookup")
+    (destination / "Sample.txt").write_text("case-policy evidence")
+    renames = []
+    for index, parent in enumerate([destination, alternate]):
+        source = tmp_path / f"source{index}.txt"
+        source.write_text("sample")
+        renames.append(
+            {
+                "file_path": str(source),
+                "new_name": "report",
+                "destination_dir": str(parent),
+            }
+        )
+    preview = file_renamer.apply_batch_rename(renames, dry_run=True)
+    actual = file_renamer.apply_batch_rename(renames)
+    assert preview["success_count"] == actual["success_count"] == 2
+    assert [r["new_path"] for r in preview["results"]] == [
+        r["new_path"] for r in actual["results"]
+    ]
+    assert preview["results"][1]["has_conflict"]
+
+
+@pytest.mark.parametrize("sensitive", [False, True])
+def test_preview_keeps_directory_identity_separate(tmp_path, monkeypatch, sensitive):
+    class CaseIgnoringPath(type(tmp_path)):
+        def __eq__(self, other):
+            return str(self).casefold() == str(other).casefold()
+
+        def __hash__(self):
+            return hash(str(self).casefold())
+
+        def resolve(self, *args, **kwargs):
+            return self
+
+    def policy(directory):
+        return sensitive if directory.name == "A" else True
+
+    monkeypatch.setattr(file_renamer, "_case_sensitive", policy)
+    state = file_renamer._PreviewState()
+    upper = CaseIgnoringPath(tmp_path / "A" / "Report.txt")
+    lower = CaseIgnoringPath(tmp_path / "a" / "Report.txt")
+    assert state.key(upper) != state.key(lower)
+    assert state.key(lower) != state.key(lower.with_name("report.txt"))
