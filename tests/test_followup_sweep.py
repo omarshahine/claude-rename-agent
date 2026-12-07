@@ -507,26 +507,35 @@ def test_blank_pdf_without_rendered_image(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("use_new_parent", [False, True])
 @pytest.mark.parametrize("explicit_destination", [False, True])
-def test_batch_preview_directory_symlink_move(
-    tmp_path, use_new_parent, explicit_destination
+@pytest.mark.parametrize("symlink", [False, True])
+def test_batch_preview_directory_move(
+    tmp_path, use_new_parent, explicit_destination, symlink
 ):
     target = tmp_path / "documents"
     target.mkdir()
     (target / "doc.txt").write_text("sample")
     alias = tmp_path / "alias"
-    alias.symlink_to(target.name, target_is_directory=True)
+    if symlink:
+        alias.symlink_to(target.name, target_is_directory=True)
+    else:
+        target.rename(alias)
     parent = tmp_path / ("archive" if use_new_parent else "alias")
     second = {"file_path": str(parent / "doc.txt"), "new_name": "renamed"}
     if explicit_destination:
         second["destination_dir"] = str(parent)
-    renames = [{"file_path": str(alias), "new_name": "archive"}, second]
+    (alias / "marker.txt").write_text("marker")
+    renames = [
+        {"file_path": str(alias / "marker.txt"), "new_name": "cached"},
+        {"file_path": str(alias), "new_name": "archive"},
+        second,
+    ]
     preview = file_renamer.apply_batch_rename(renames, dry_run=True)
-    assert alias.is_symlink() and not (tmp_path / "archive").exists()
+    assert alias.is_dir() and not (tmp_path / "archive").exists()
     actual = file_renamer.apply_batch_rename(renames)
     assert (
         preview["success_count"]
         == actual["success_count"]
-        == (2 if use_new_parent else 1)
+        == (3 if use_new_parent else 2)
     )
     for predicted, applied in zip(preview["results"], actual["results"]):
         assert ("error" in predicted) == ("error" in applied)

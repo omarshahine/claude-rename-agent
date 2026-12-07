@@ -72,6 +72,7 @@ class _PreviewState:
         self.keys: dict[str, tuple[str, str]] = {}
         self.directories: dict[str, tuple[Path, Optional[bool]]] = {}
         self.symlinks: dict[tuple[str, str], Path] = {}
+        self.directory_aliases: dict[tuple[str, str], Path] = {}
         self.parents: dict[str, Path] = {}
         self.changed_parents: set[str] = set()
 
@@ -108,8 +109,10 @@ class _PreviewState:
             target = self.symlinks.get(key)
             if target is None and key not in self.reserved and entry.is_symlink():
                 target = entry.readlink()
-            if target is not None:
-                target = target if target.is_absolute() else parent / target
+            if key in self.directory_aliases:
+                resolved = self.directory_aliases[key]
+            elif target is not None:
+                target = target if target.is_absolute() else path.parent / target
                 resolved = self.directory(target, depth + 1)
             else:
                 resolved = entry.resolve()
@@ -130,6 +133,7 @@ class _PreviewState:
         except OSError:
             return False
         # Use the virtual parent for live lookups as well as reservations.
+        logical_path = path
         path = self.directory(path.parent) / path.name
         seen = set() if seen is None else seen
         if key in seen:
@@ -144,29 +148,35 @@ class _PreviewState:
         else:
             target = path.readlink() if path.is_symlink() else None
         if target is not None:
-            target = target if target.is_absolute() else path.parent / target
+            target = target if target.is_absolute() else logical_path.parent / target
             return self.exists(target, seen)
         return path.exists()
 
     def move(self, source: Path, destination: Path):
         key = self.key(source)
+        directory = self.directory_aliases.pop(key, None)
         if key in self.reserved:
             target = self.symlinks.pop(key, None)
         else:
             entry = self.directory(source.parent) / source.name
             target = entry.readlink() if entry.is_symlink() else None
+            if target is None and entry.is_dir():
+                directory = entry
         self.reserved.discard(key)
         self.vacated.add(key)
         destination_key = self.key(destination)
         self.changed_parents.update((key[0], destination_key[0]))
         self.reserved.add(destination_key)
+        self.symlinks.pop(destination_key, None)
+        self.directory_aliases.pop(destination_key, None)
         if target is not None:
             self.symlinks[destination_key] = target
+        elif directory is not None:
+            self.directory_aliases[destination_key] = directory
         else:
-            self.symlinks.pop(destination_key, None)
-        if target is not None:
-            self.keys.clear()
-            self.parents.clear()
+            return
+        self.keys.clear()
+        self.parents.clear()
 
 
 def get_unique_path(
