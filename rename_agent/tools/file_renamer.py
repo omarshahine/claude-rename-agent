@@ -125,6 +125,10 @@ class _PreviewState:
                 target = entry.readlink()
             if key in self.directory_aliases:
                 resolved = self.directory_aliases[key]
+            elif key in self.reserved and target is None:
+                raise NotADirectoryError(
+                    "Directory was replaced by a file earlier in the batch"
+                )
             elif target is not None:
                 target = target if target.is_absolute() else path.parent / target
                 resolved = self.directory(target, depth + 1)
@@ -187,8 +191,9 @@ class _PreviewState:
             self.symlinks[destination_key] = target
         elif directory is not None:
             self.directory_aliases[destination_key] = directory
-        else:
+        elif destination_key not in self.vacated:
             return
+        # Replacing a vacated directory with a file invalidates child lookups too.
         self.keys.clear()
         self.parents.clear()
 
@@ -267,6 +272,13 @@ def preview_rename(
     if destination_dir:
         dest_path = Path(destination_dir)
         if not (_state.exists(dest_path) if _state is not None else dest_path.exists()):
+            return {"error": f"Destination directory not found: {destination_dir}"}
+        if _state is not None:
+            try:
+                _state.directory(dest_path)
+            except OSError:
+                return {"error": f"Destination directory not found: {destination_dir}"}
+        elif not dest_path.is_dir():
             return {"error": f"Destination directory not found: {destination_dir}"}
         new_path = dest_path / new_filename
     else:
