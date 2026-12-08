@@ -660,3 +660,26 @@ def test_batch_preview_file_replaces_moved_directory(
     )
     assert message in preview["results"][-1]["error"]
     assert message in actual["results"][-1]["error"]
+
+
+def test_batch_preview_rejects_existing_file_destination(tmp_path):
+    source = tmp_path / "source.txt"
+    source.write_text("sample")
+    destination = tmp_path / "destination"
+    destination.write_text("unchanged")
+    renames = [
+        {
+            "file_path": str(source),
+            "new_name": "rejected",
+            "destination_dir": str(destination),
+        },
+        {"file_path": str(source), "new_name": "accepted"},
+    ]
+    preview = file_renamer.apply_batch_rename(renames, dry_run=True)
+    assert source.read_text() == "sample"
+    actual = file_renamer.apply_batch_rename(renames)
+    assert preview["success_count"] == actual["success_count"] == 1
+    assert preview["failure_count"] == actual["failure_count"] == 1
+    assert preview["results"][0]["error"] == actual["results"][0]["error"]
+    assert preview["results"][1]["new_path"] == actual["results"][1]["new_path"]
+    assert destination.read_text() == "unchanged"

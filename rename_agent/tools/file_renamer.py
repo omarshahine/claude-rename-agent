@@ -275,7 +275,10 @@ def preview_rename(
             return {"error": f"Destination directory not found: {destination_dir}"}
         if _state is not None:
             try:
-                _state.directory(dest_path)
+                if not _state.directory(dest_path).is_dir():
+                    return {
+                        "error": f"Destination directory not found: {destination_dir}"
+                    }
             except OSError:
                 return {"error": f"Destination directory not found: {destination_dir}"}
         elif not dest_path.is_dir():
