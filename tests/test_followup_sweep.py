@@ -620,3 +620,66 @@ def test_preview_keeps_directory_identity_separate(tmp_path, monkeypatch, sensit
     lower = CaseIgnoringPath(tmp_path / "a" / "Report.txt")
     assert state.key(upper) != state.key(lower)
     assert state.key(lower) != state.key(lower.with_name("report.txt"))
+
+
+@pytest.mark.parametrize("cache_child", [False, True])
+@pytest.mark.parametrize("explicit_destination", [False, True])
+def test_batch_preview_file_replaces_moved_directory(
+    tmp_path, cache_child, explicit_destination
+):
+    directory = tmp_path / "folder"
+    directory.mkdir()
+    child = directory / "child.txt"
+    child.write_text("sample")
+    replacement = tmp_path / "replacement"
+    replacement.write_text("sample")
+    renames = []
+    if cache_child:
+        renames.append({"file_path": str(child), "new_name": "cached"})
+        child = directory / "cached.txt"
+    renames.extend(
+        [
+            {"file_path": str(directory), "new_name": "archive"},
+            {"file_path": str(replacement), "new_name": "folder"},
+            {"file_path": str(child), "new_name": "renamed"},
+        ]
+    )
+    if explicit_destination:
+        source = tmp_path / "other.txt"
+        source.write_text("sample")
+        renames[-1] = {
+            "file_path": str(source),
+            "new_name": "renamed",
+            "destination_dir": str(directory),
+        }
+    preview = file_renamer.apply_batch_rename(renames, dry_run=True)
+    actual = file_renamer.apply_batch_rename(renames)
+    assert preview["success_count"] == actual["success_count"] == len(renames) - 1
+    message = (
+        "Destination directory not found" if explicit_destination else "File not found"
+    )
+    assert message in preview["results"][-1]["error"]
+    assert message in actual["results"][-1]["error"]
+
+
+def test_batch_preview_rejects_existing_file_destination(tmp_path):
+    source = tmp_path / "source.txt"
+    source.write_text("sample")
+    destination = tmp_path / "destination"
+    destination.write_text("unchanged")
+    renames = [
+        {
+            "file_path": str(source),
+            "new_name": "rejected",
+            "destination_dir": str(destination),
+        },
+        {"file_path": str(source), "new_name": "accepted"},
+    ]
+    preview = file_renamer.apply_batch_rename(renames, dry_run=True)
+    assert source.read_text() == "sample"
+    actual = file_renamer.apply_batch_rename(renames)
+    assert preview["success_count"] == actual["success_count"] == 1
+    assert preview["failure_count"] == actual["failure_count"] == 1
+    assert preview["results"][0]["error"] == actual["results"][0]["error"]
+    assert preview["results"][1]["new_path"] == actual["results"][1]["new_path"]
+    assert destination.read_text() == "unchanged"
